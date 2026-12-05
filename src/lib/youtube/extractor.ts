@@ -169,7 +169,7 @@ async function extractViaYtdl(videoId: string): Promise<YouTubeVideoInfo> {
   const rawAudios: YouTubeFormatOption[] = [];
 
   for (const f of info.formats) {
-    if (!f.url) continue;
+    if (!f.url || f.isDrm || f.isOtf) continue;
     const { sizeNum, sizeFormatted } = safeFormatSize(f.contentLength);
 
     if (f.hasVideo) {
@@ -189,6 +189,8 @@ async function extractViaYtdl(videoId: string): Promise<YouTubeVideoInfo> {
         source: 'ytdl',
       });
     } else if (f.hasAudio && !f.hasVideo) {
+      if (f.audioTrack && !f.audioTrack.audioIsDefault) continue;
+      if (f.isDrc) continue;
       const bitrate = f.audioBitrate || 128;
       const ext = f.container === 'mp4' ? 'm4a' : f.container || 'webm';
       rawAudios.push({
@@ -486,11 +488,19 @@ export async function getYouTubeVideoInfo(
   try {
     return await extractViaYtdl(videoId);
   } catch (ytdlErr: any) {
+    const causeMsg = ytdlErr?.cause?.message
+      ? ` [cause: ${ytdlErr.cause.message}]`
+      : '';
+    const attemptDetail = Array.isArray(ytdlErr?.attempts)
+      ? ` [attempts: ${ytdlErr.attempts
+          .map((a: any) => `${a.client}:${a.step}:${a.error?.message || a.code || 'err'}`)
+          .join('; ')}]`
+      : '';
     logs.push({
       engine: 'ytdl',
       target: 'youtube.com/youtubei',
       status: 'failed',
-      message: ytdlErr?.message || String(ytdlErr),
+      message: `${ytdlErr?.message || String(ytdlErr)}${causeMsg}${attemptDetail}`,
       durationMs: Date.now() - t0,
     });
     console.warn('Primary ytdl extraction failed, trying cloud engines in parallel:', ytdlErr);
