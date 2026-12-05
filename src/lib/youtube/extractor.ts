@@ -1,4 +1,4 @@
-import { Ytdl, Client, DEFAULT_CLIENTS } from '@distube/ytdl-core';
+import { Ytdl } from '@distube/ytdl-core';
 import { formatBytes } from '@/lib/validation/file-validator';
 
 export interface YouTubeFormatOption {
@@ -155,9 +155,7 @@ function deduplicateAudioFormats(
 
 async function extractViaYtdl(videoId: string): Promise<YouTubeVideoInfo> {
   const url = `https://www.youtube.com/watch?v=${videoId}`;
-  const ytdlClient = new Ytdl({
-    clients: [Client.VisionOS, Client.WebEmbedded, Client.Tv, ...DEFAULT_CLIENTS],
-  });
+  const ytdlClient = new Ytdl();
   const info = await ytdlClient.getInfo(url);
 
   const details = info.videoDetails;
