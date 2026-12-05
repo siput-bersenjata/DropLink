@@ -529,10 +529,14 @@ export default function YouTubeLabPage() {
                       Tidak ada format video yang tersedia untuk video ini.
                     </p>
                   ) : (
-                    videoInfo.videoFormats.map((fmt) => (
+                    videoInfo.videoFormats.map((fmt, idx) => (
                       <div
                         key={fmt.id}
-                        className="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/70 hover:bg-white hover:border-blue-200 hover:shadow-md transition-all"
+                        className={`flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-all hover:shadow-md hover:border-blue-400 ${
+                          idx % 2 === 0
+                            ? 'bg-white border-slate-200/90'
+                            : 'bg-blue-50/75 border-blue-200/70'
+                        }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-black tracking-wide flex-shrink-0">
@@ -629,10 +633,14 @@ export default function YouTubeLabPage() {
                       </p>
                     )
                   ) : (
-                    videoInfo.audioFormats.map((fmt) => (
+                    videoInfo.audioFormats.map((fmt, idx) => (
                       <div
                         key={fmt.id}
-                        className="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/70 hover:bg-white hover:border-emerald-200 hover:shadow-md transition-all"
+                        className={`flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-all hover:shadow-md hover:border-emerald-400 ${
+                          idx % 2 === 0
+                            ? 'bg-white border-slate-200/90'
+                            : 'bg-emerald-50/75 border-emerald-200/70'
+                        }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-black tracking-wide flex-shrink-0">
