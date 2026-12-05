@@ -21,6 +21,9 @@ import {
   Copy,
   Check,
   Terminal,
+  ArrowUpDown,
+  Filter,
+  Sparkles,
 } from 'lucide-react';
 import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
@@ -28,7 +31,15 @@ import BotBlockedModal from '@/components/security/BotBlockedModal';
 import { extractAudioFromVideoProxy } from '@/lib/youtube/audio-extractor';
 import { extractYouTubeVideoId } from '@/lib/youtube/validator';
 import { fetchYouTubeInfoFromBrowser } from '@/lib/youtube/client-fallback';
-import type { YouTubeVideoInfo, YouTubeFormatOption } from '@/lib/youtube/parser';
+import {
+  getFilteredAndSortedVideos,
+  getFilteredAndSortedAudios,
+  type YouTubeVideoInfo,
+  type YouTubeFormatOption,
+  type VideoSortOrder,
+  type AudioSortOrder,
+  type AudioFormatFilter,
+} from '@/lib/youtube/parser';
 
 interface LabHistoryEntry {
   videoId: string;
@@ -52,6 +63,9 @@ export default function YouTubeLabPage() {
   const [copiedError, setCopiedError] = useState(false);
   const [videoInfo, setVideoInfo] = useState<YouTubeVideoInfo | null>(null);
   const [activeTab, setActiveTab] = useState<'video' | 'audio'>('video');
+  const [videoSort, setVideoSort] = useState<VideoSortOrder>('best');
+  const [audioFormatFilter, setAudioFormatFilter] = useState<AudioFormatFilter>('all');
+  const [audioSort, setAudioSort] = useState<AudioSortOrder>('best');
 
   // Security states
   const [honeypot, setHoneypot] = useState('');
@@ -233,6 +247,14 @@ export default function YouTubeLabPage() {
       // Fallback
     }
   };
+
+  const displayedVideos = videoInfo
+    ? getFilteredAndSortedVideos(videoInfo.videoFormats, videoSort)
+    : [];
+
+  const displayedAudios = videoInfo
+    ? getFilteredAndSortedAudios(videoInfo.audioFormats, audioFormatFilter, audioSort)
+    : [];
 
   const bestMuxAudio =
     videoInfo?.audioFormats?.find((a) => a.container === 'm4a') ||
@@ -553,15 +575,49 @@ export default function YouTubeLabPage() {
             </div>
 
             {/* Format Options List */}
-            <div className="p-5 sm:p-6 space-y-2.5 max-h-[420px] overflow-y-auto">
+            <div className="p-5 sm:p-6 space-y-2.5 max-h-[460px] overflow-y-auto">
               {activeTab === 'video' && (
                 <>
-                  {videoInfo.videoFormats.length === 0 ? (
+                  {/* Video Sort Bar */}
+                  {videoInfo.videoFormats.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-2 border-b border-slate-100">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-500">
+                        <ArrowUpDown className="w-3.5 h-3.5 text-blue-600" />
+                        Urutkan Kualitas:
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setVideoSort('best')}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all ${
+                            videoSort === 'best'
+                              ? 'bg-blue-600 text-white shadow-sm'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          Kualitas Terbaik
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVideoSort('smallest')}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all ${
+                            videoSort === 'smallest'
+                              ? 'bg-blue-600 text-white shadow-sm'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          Hemat Kuota (Terkecil)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {displayedVideos.length === 0 ? (
                     <p className="text-xs text-slate-500 text-center py-6">
                       Tidak ada format video yang tersedia untuk video ini.
                     </p>
                   ) : (
-                    videoInfo.videoFormats.map((fmt, idx) => (
+                    displayedVideos.map((fmt, idx) => (
                       <div
                         key={fmt.id}
                         className={`flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-all hover:shadow-md hover:border-blue-400 ${
@@ -580,6 +636,12 @@ export default function YouTubeLabPage() {
                               <span className="text-xs font-bold uppercase text-slate-700">
                                 {fmt.hasAudio || canAutoMux ? 'MP4' : fmt.container}
                               </span>
+                              {idx === 0 && videoSort === 'best' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">
+                                  <Sparkles className="w-3 h-3" />
+                                  Terbaik
+                                </span>
+                              )}
                               {fmt.hasAudio || canAutoMux ? (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                   <Volume2 className="w-3 h-3" />
@@ -613,6 +675,54 @@ export default function YouTubeLabPage() {
 
               {activeTab === 'audio' && (
                 <>
+                  {/* Audio Format Filter & Sort Bar */}
+                  {videoInfo.audioFormats.length > 0 && (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3.5 mb-2 border-b border-slate-100">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 mr-1">
+                          <Filter className="w-3.5 h-3.5 text-emerald-600" />
+                          Format:
+                        </span>
+                        {(
+                          [
+                            { id: 'all', label: 'Semua' },
+                            { id: 'm4a', label: 'M4A' },
+                            { id: 'webm', label: 'WEBM' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setAudioFormatFilter(opt.id)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                              audioFormatFilter === opt.id
+                                ? 'bg-emerald-600 text-white shadow-sm'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 mr-1">
+                          <ArrowUpDown className="w-3.5 h-3.5 text-emerald-600" />
+                          Urutkan:
+                        </span>
+                        <select
+                          value={audioSort}
+                          onChange={(e) => setAudioSort(e.target.value as AudioSortOrder)}
+                          className="bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-slate-700 text-[11px] font-bold rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 cursor-pointer"
+                        >
+                          <option value="best">Kualitas Terbaik (Atas Duluan)</option>
+                          <option value="by_format">Berdasarkan Format &amp; Terbaik</option>
+                          <option value="smallest">Ukuran Terkecil (Hemat Kuota)</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
                   {videoInfo.audioFormats.length === 0 ? (
                     fallbackAudioSource ? (
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 shadow-sm">
@@ -662,8 +772,12 @@ export default function YouTubeLabPage() {
                         Tidak ada format audio terpisah yang tersedia.
                       </p>
                     )
+                  ) : displayedAudios.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      Tidak ada stream audio untuk filter format yang dipilih. Coba pilih &quot;Semua&quot;.
+                    </p>
                   ) : (
-                    videoInfo.audioFormats.map((fmt, idx) => (
+                    displayedAudios.map((fmt, idx) => (
                       <div
                         key={fmt.id}
                         className={`flex items-center justify-between gap-3 p-3.5 rounded-2xl border transition-all hover:shadow-md hover:border-emerald-400 ${
@@ -678,10 +792,16 @@ export default function YouTubeLabPage() {
                           </div>
 
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
                               <span className="text-xs font-bold uppercase text-slate-700">
                                 {fmt.container}
                               </span>
+                              {idx === 0 && audioSort !== 'smallest' && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">
+                                  <Sparkles className="w-3 h-3" />
+                                  Kualitas Terbaik
+                                </span>
+                              )}
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                 <Music className="w-3 h-3" />
                                 Audio Murni

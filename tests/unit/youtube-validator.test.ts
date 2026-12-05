@@ -7,7 +7,11 @@ import {
   formatDuration,
   isAllowedStreamHost,
 } from '@/lib/youtube/extractor';
-import { parseInvidiousVideoData } from '@/lib/youtube/parser';
+import {
+  parseInvidiousVideoData,
+  getFilteredAndSortedVideos,
+  getFilteredAndSortedAudios,
+} from '@/lib/youtube/parser';
 
 describe('YouTube Validator & Helpers', () => {
   it('should extract video ID from standard watch URL', () => {
@@ -95,5 +99,40 @@ describe('YouTube Validator & Helpers', () => {
     expect(parsed.videoFormats[0].deliveryMode).toBe('direct-browser');
     expect(parsed.audioFormats.length).toBe(1);
     expect(parsed.audioFormats[0].qualityLabel).toBe('129 kbps');
+  });
+
+  it('should filter and sort video and audio formats with best quality on top', () => {
+    const sampleVideos: any[] = [
+      { id: 'v1', type: 'video', qualityLabel: '360p', container: 'mp4', hasAudio: true, hasVideo: true, contentLength: 100 },
+      { id: 'v2', type: 'video', qualityLabel: '1080p', container: 'mp4', hasAudio: false, hasVideo: true, contentLength: 500 },
+      { id: 'v3', type: 'video', qualityLabel: '720p', container: 'mp4', hasAudio: false, hasVideo: true, contentLength: 300 },
+    ];
+    expect(getFilteredAndSortedVideos(sampleVideos, 'best').map((v) => v.qualityLabel)).toEqual([
+      '1080p',
+      '720p',
+      '360p',
+    ]);
+    expect(getFilteredAndSortedVideos(sampleVideos, 'smallest').map((v) => v.qualityLabel)).toEqual([
+      '360p',
+      '720p',
+      '1080p',
+    ]);
+
+    const sampleAudios: any[] = [
+      { id: 'a1', type: 'audio', qualityLabel: '50 kbps', container: 'webm', bitrate: 50 },
+      { id: 'a2', type: 'audio', qualityLabel: '129 kbps', container: 'm4a', bitrate: 129 },
+      { id: 'a3', type: 'audio', qualityLabel: '153 kbps', container: 'webm', bitrate: 153 },
+    ];
+    expect(getFilteredAndSortedAudios(sampleAudios, 'all', 'best').map((a) => a.bitrate)).toEqual([
+      153,
+      129,
+      50,
+    ]);
+    expect(getFilteredAndSortedAudios(sampleAudios, 'm4a', 'best').map((a) => a.container)).toEqual([
+      'm4a',
+    ]);
+    expect(
+      getFilteredAndSortedAudios(sampleAudios, 'all', 'by_format').map((a) => `${a.container}:${a.bitrate}`)
+    ).toEqual(['m4a:129', 'webm:153', 'webm:50']);
   });
 });

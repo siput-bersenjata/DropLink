@@ -56,9 +56,70 @@ export function formatDuration(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+export type VideoSortOrder = 'best' | 'smallest';
+export type AudioSortOrder = 'best' | 'by_format' | 'smallest';
+export type AudioFormatFilter = 'all' | 'm4a' | 'webm';
+
 function parseResolutionNumber(label: string): number {
   const match = label.match(/(\d+)p/);
   return match ? parseInt(match[1], 10) : 0;
+}
+
+export function getFilteredAndSortedVideos(
+  formats: YouTubeFormatOption[],
+  sortOrder: VideoSortOrder = 'best'
+): YouTubeFormatOption[] {
+  const copy = [...formats];
+  copy.sort((a, b) => {
+    const resA = parseResolutionNumber(a.qualityLabel);
+    const resB = parseResolutionNumber(b.qualityLabel);
+    if (sortOrder === 'smallest') {
+      if (resA !== resB) return resA - resB;
+      return (a.contentLength || 0) - (b.contentLength || 0);
+    }
+    // 'best'
+    if (resB !== resA) return resB - resA;
+    if (a.hasAudio !== b.hasAudio) return a.hasAudio ? -1 : 1;
+    return (b.contentLength || 0) - (a.contentLength || 0);
+  });
+  return copy;
+}
+
+export function getFilteredAndSortedAudios(
+  formats: YouTubeFormatOption[],
+  formatFilter: AudioFormatFilter = 'all',
+  sortOrder: AudioSortOrder = 'best'
+): YouTubeFormatOption[] {
+  const filtered =
+    formatFilter === 'all'
+      ? [...formats]
+      : formats.filter((f) => f.container.toLowerCase() === formatFilter);
+
+  filtered.sort((a, b) => {
+    const brA = a.bitrate || 0;
+    const brB = b.bitrate || 0;
+
+    if (sortOrder === 'smallest') {
+      if (brA !== brB) return brA - brB;
+      return (a.contentLength || 0) - (b.contentLength || 0);
+    }
+
+    if (sortOrder === 'by_format') {
+      const fmtCompare = a.container.localeCompare(b.container);
+      if (fmtCompare !== 0) return fmtCompare;
+      if (brB !== brA) return brB - brA;
+      return (b.contentLength || 0) - (a.contentLength || 0);
+    }
+
+    // 'best': highest bitrate always at the very top
+    if (brB !== brA) return brB - brA;
+    if (a.container !== b.container) {
+      return a.container === 'm4a' ? -1 : 1;
+    }
+    return (b.contentLength || 0) - (a.contentLength || 0);
+  });
+
+  return filtered;
 }
 
 export function deduplicateVideoFormats(
