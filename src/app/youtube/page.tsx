@@ -26,7 +26,9 @@ import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
 import BotBlockedModal from '@/components/security/BotBlockedModal';
 import { extractAudioFromVideoProxy } from '@/lib/youtube/audio-extractor';
-import type { YouTubeVideoInfo, YouTubeFormatOption } from '@/lib/youtube/extractor';
+import { extractYouTubeVideoId } from '@/lib/youtube/validator';
+import { fetchYouTubeInfoFromBrowser } from '@/lib/youtube/client-fallback';
+import type { YouTubeVideoInfo, YouTubeFormatOption } from '@/lib/youtube/parser';
 
 interface LabHistoryEntry {
   videoId: string;
@@ -150,6 +152,35 @@ export default function YouTubeLabPage() {
           setBotBlockedOpen(true);
           return;
         }
+        // Server failed (e.g. cloud datacenter IP blocked by YouTube).
+        // Automatically attempt Browser-Side CORS Fallback from the user's residential IP!
+        const parsedUrl = extractYouTubeVideoId(urlToCheck);
+        if (parsedUrl.valid && parsedUrl.videoId && res.status >= 500) {
+          const browserResult = await fetchYouTubeInfoFromBrowser(parsedUrl.videoId);
+          if ('info' in browserResult) {
+            setVideoInfo(browserResult.info);
+            saveToLabHistory(browserResult.info, urlToCheck);
+            if (browserResult.info.videoFormats?.length > 0) {
+              setActiveTab('video');
+            } else if (browserResult.info.audioFormats?.length > 0) {
+              setActiveTab('audio');
+            }
+            return;
+          }
+
+          const logPayload = {
+            ...(data.debugLog || {
+              timestamp: new Date().toISOString(),
+              httpStatus: res.status,
+              url: urlToCheck,
+              error: data.error || 'Unknown API error',
+            }),
+            browserFallbackError: browserResult.error,
+          };
+          setErrorLog(JSON.stringify(logPayload, null, 2));
+          throw new Error(data.error || 'Gagal mengambil informasi video YouTube.');
+        }
+
         const logPayload = data.debugLog || {
           timestamp: new Date().toISOString(),
           httpStatus: res.status,
@@ -202,6 +233,9 @@ export default function YouTubeLabPage() {
 
   const buildDownloadHref = (fmt: YouTubeFormatOption) => {
     if (!videoInfo) return '#';
+    if (fmt.deliveryMode === 'direct-browser') {
+      return fmt.directUrl;
+    }
     const params = new URLSearchParams({
       streamUrl: fmt.directUrl,
       title: videoInfo.title,
@@ -426,6 +460,8 @@ export default function YouTubeLabPage() {
                 <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 mb-2">
                   {videoInfo.engineUsed === 'ytdl'
                     ? 'Direct YouTube Stream'
+                    : videoInfo.engineUsed === 'browser-direct'
+                    ? 'Browser Direct Bypass (Anti-Blokir Cloud)'
                     : videoInfo.engineUsed === 'hybrid-cloud'
                     ? 'Hybrid Cloud Engine'
                     : videoInfo.engineUsed === 'invidious-fallback'
@@ -439,6 +475,11 @@ export default function YouTubeLabPage() {
                   <User className="w-3.5 h-3.5 text-slate-400" />
                   <span className="truncate">{videoInfo.author}</span>
                 </div>
+                {videoInfo.engineUsed === 'browser-direct' && (
+                  <p className="mt-2.5 text-[11px] text-blue-700 bg-blue-50/80 border border-blue-200/80 rounded-xl px-3 py-1.5 leading-relaxed">
+                    Tips simpan: Klik <b>Unduh</b> untuk membuka stream di tab baru, lalu tekan <b>Ctrl+S</b> (atau ikon <b>⋮ &gt; Download</b>) untuk menyimpan ke perangkat.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -523,6 +564,8 @@ export default function YouTubeLabPage() {
 
                         <a
                           href={buildDownloadHref(fmt)}
+                          target={fmt.deliveryMode === 'direct-browser' ? '_blank' : undefined}
+                          rel={fmt.deliveryMode === 'direct-browser' ? 'noopener noreferrer' : undefined}
                           className="flex-shrink-0 inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#1d4ed8] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
                         >
                           <Download className="w-3.5 h-3.5" />
@@ -614,6 +657,8 @@ export default function YouTubeLabPage() {
 
                         <a
                           href={buildDownloadHref(fmt)}
+                          target={fmt.deliveryMode === 'direct-browser' ? '_blank' : undefined}
+                          rel={fmt.deliveryMode === 'direct-browser' ? 'noopener noreferrer' : undefined}
                           className="flex-shrink-0 inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
                         >
                           <Download className="w-3.5 h-3.5" />

@@ -7,6 +7,7 @@ import {
   formatDuration,
   isAllowedStreamHost,
 } from '@/lib/youtube/extractor';
+import { parseInvidiousVideoData } from '@/lib/youtube/parser';
 
 describe('YouTube Validator & Helpers', () => {
   it('should extract video ID from standard watch URL', () => {
@@ -60,5 +61,39 @@ describe('YouTube Validator & Helpers', () => {
     );
     expect(isAllowedStreamHost('http://127.0.0.1:8080/secret')).toBe(false);
     expect(isAllowedStreamHost('https://169.254.169.254/latest/meta-data')).toBe(false);
+  });
+
+  it('should parse Invidious adaptive video and audio formats cleanly', () => {
+    const mockData = {
+      title: 'Test Video Lab',
+      author: 'Lab Channel',
+      lengthSeconds: 120,
+      adaptiveFormats: [
+        {
+          itag: '137',
+          type: 'video/mp4; codecs="avc1.640028"',
+          qualityLabel: '1080p',
+          container: 'mp4',
+          clen: '10485760',
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=137',
+        },
+        {
+          itag: '140',
+          type: 'audio/mp4; codecs="mp4a.40.2"',
+          container: 'm4a',
+          bitrate: '129000',
+          clen: '2097152',
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=140',
+        },
+      ],
+    };
+
+    const parsed = parseInvidiousVideoData(mockData, 'pc_19bqfRsg', 'direct-browser');
+    expect(parsed.engineUsed).toBe('browser-direct');
+    expect(parsed.videoFormats.length).toBe(1);
+    expect(parsed.videoFormats[0].qualityLabel).toBe('1080p');
+    expect(parsed.videoFormats[0].deliveryMode).toBe('direct-browser');
+    expect(parsed.audioFormats.length).toBe(1);
+    expect(parsed.audioFormats[0].qualityLabel).toBe('129 kbps');
   });
 });
