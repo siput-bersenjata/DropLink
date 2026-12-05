@@ -1,4 +1,5 @@
 import { Ytdl } from '@distube/ytdl-core';
+import { isAllowedStreamHost } from './validator';
 import {
   YouTubeFormatOption,
   YouTubeVideoInfo,
@@ -11,7 +12,7 @@ import {
 } from './parser';
 
 export type { YouTubeFormatOption, YouTubeVideoInfo };
-export { formatDuration };
+export { formatDuration, isAllowedStreamHost };
 
 export interface EngineAttemptLog {
   engine: string;
@@ -342,21 +343,5 @@ export async function getYouTubeVideoInfo(
       : 'Gagal mengambil informasi video YouTube. Pastikan link valid, video tidak bersifat privat, dan tidak dibatasi usia.';
 
     throw new YouTubeExtractionError(msg, videoId, logs);
-  }
-}
-
-export function isAllowedStreamHost(streamUrl: string): boolean {
-  try {
-    const parsed = new URL(streamUrl);
-    const host = parsed.hostname.toLowerCase();
-    return (
-      host.endsWith('.googlevideo.com') ||
-      host === 'googlevideo.com' ||
-      host.includes('piped') ||
-      host.includes('invidious') ||
-      host.endsWith('.ggpht.com')
-    );
-  } catch {
-    return false;
   }
 }

@@ -1,9 +1,11 @@
 import { NextResponse } from 'next/server';
-import { isAllowedStreamHost } from '@/lib/youtube/extractor';
-import { sanitizeDownloadFilename } from '@/lib/youtube/validator';
+import {
+  isAllowedStreamHost,
+  sanitizeDownloadFilename,
+} from '@/lib/youtube/validator';
 
+export const runtime = 'edge';
 export const dynamic = 'force-dynamic';
-export const maxDuration = 60;
 
 export async function GET(request: Request) {
   try {
@@ -21,7 +23,7 @@ export async function GET(request: Request) {
 
     const upstreamHeaders: HeadersInit = {
       'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     };
 
     const rangeHeader = request.headers.get('range');
@@ -36,7 +38,7 @@ export async function GET(request: Request) {
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
       return NextResponse.json(
         {
-          error: `Gagal mengunduh stream media (Status: ${upstreamRes.status}). Link stream mungkin sudah kedaluwarsa, silakan klik Proses ulang.`,
+          error: `Gagal mengunduh stream media (Status: ${upstreamRes.status}).`,
         },
         { status: 502 }
       );

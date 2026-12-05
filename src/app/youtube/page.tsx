@@ -40,6 +40,9 @@ interface LabHistoryEntry {
 }
 
 const LAB_HISTORY_KEY = 'droplink_yt_lab_history_v1';
+const YT_WORKER_URL =
+  process.env.NEXT_PUBLIC_YT_WORKER_URL ||
+  'https://yt-worker-production-9bfefed0.up.railway.app';
 
 export default function YouTubeLabPage() {
   const [urlInput, setUrlInput] = useState('');
@@ -231,11 +234,40 @@ export default function YouTubeLabPage() {
     }
   };
 
+  const bestMuxAudio =
+    videoInfo?.audioFormats?.find((a) => a.container === 'm4a') ||
+    videoInfo?.audioFormats?.[0] ||
+    null;
+
+  const canAutoMux = Boolean(YT_WORKER_URL && bestMuxAudio);
+
   const buildDownloadHref = (fmt: YouTubeFormatOption) => {
     if (!videoInfo) return '#';
+
+    // 1. Video format: auto-mux with audio on Railway ffmpeg worker if video-only
+    if (fmt.type === 'video' && !fmt.hasAudio && bestMuxAudio && YT_WORKER_URL) {
+      const params = new URLSearchParams({
+        video_url: fmt.directUrl,
+        audio_url: bestMuxAudio.directUrl,
+        title: videoInfo.title,
+        audio_is_mp4: bestMuxAudio.container === 'm4a' ? 'true' : 'false',
+      });
+      return `${YT_WORKER_URL}/mux?${params.toString()}`;
+    }
+
+    // 2. Direct browser audio or progressive video: proxy cleanly via Railway so Content-Disposition downloads directly
     if (fmt.deliveryMode === 'direct-browser') {
+      if (fmt.type === 'audio' && YT_WORKER_URL) {
+        const params = new URLSearchParams({
+          audio_url: fmt.directUrl,
+          title: videoInfo.title,
+          ext: fmt.container || 'm4a',
+        });
+        return `${YT_WORKER_URL}/audio-proxy?${params.toString()}`;
+      }
       return fmt.directUrl;
     }
+
     const params = new URLSearchParams({
       streamUrl: fmt.directUrl,
       title: videoInfo.title,
@@ -476,8 +508,8 @@ export default function YouTubeLabPage() {
                   <span className="truncate">{videoInfo.author}</span>
                 </div>
                 {videoInfo.engineUsed === 'browser-direct' && (
-                  <p className="mt-2.5 text-[11px] text-blue-700 bg-blue-50/80 border border-blue-200/80 rounded-xl px-3 py-1.5 leading-relaxed">
-                    Tips simpan: Klik <b>Unduh</b> untuk membuka stream di tab baru, lalu tekan <b>Ctrl+S</b> (atau ikon <b>⋮ &gt; Download</b>) untuk menyimpan ke perangkat.
+                  <p className="mt-2.5 text-[11px] text-emerald-800 bg-emerald-50/90 border border-emerald-200/80 rounded-xl px-3 py-1.5 leading-relaxed">
+                    <b>Auto-Mux Aktif:</b> Setiap unduhan video otomatis digabungkan dengan suaranya oleh server Railway (`ffmpeg`) menjadi satu file `.mp4` bersuara penuh! (Proses file besar memerlukan beberapa detik sebelum unduhan dimulai).
                   </p>
                 )}
               </div>
@@ -546,9 +578,9 @@ export default function YouTubeLabPage() {
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
                               <span className="text-xs font-bold uppercase text-slate-700">
-                                {fmt.container}
+                                {fmt.hasAudio || canAutoMux ? 'MP4' : fmt.container}
                               </span>
-                              {fmt.hasAudio ? (
+                              {fmt.hasAudio || canAutoMux ? (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                   <Volume2 className="w-3 h-3" />
                                   Dengan Suara
@@ -568,8 +600,6 @@ export default function YouTubeLabPage() {
 
                         <a
                           href={buildDownloadHref(fmt)}
-                          target={fmt.deliveryMode === 'direct-browser' ? '_blank' : undefined}
-                          rel={fmt.deliveryMode === 'direct-browser' ? 'noopener noreferrer' : undefined}
                           className="flex-shrink-0 inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#1d4ed8] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
                         >
                           <Download className="w-3.5 h-3.5" />
@@ -665,8 +695,6 @@ export default function YouTubeLabPage() {
 
                         <a
                           href={buildDownloadHref(fmt)}
-                          target={fmt.deliveryMode === 'direct-browser' ? '_blank' : undefined}
-                          rel={fmt.deliveryMode === 'direct-browser' ? 'noopener noreferrer' : undefined}
                           className="flex-shrink-0 inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
                         >
                           <Download className="w-3.5 h-3.5" />

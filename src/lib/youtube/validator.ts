@@ -109,3 +109,19 @@ export function sanitizeDownloadFilename(title: string, ext: string): string {
   const safeExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'mp4';
   return `${safeBase}.${safeExt}`;
 }
+
+export function isAllowedStreamHost(streamUrl: string): boolean {
+  try {
+    const parsed = new URL(streamUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.googlevideo.com') ||
+      host === 'googlevideo.com' ||
+      host.includes('piped') ||
+      host.includes('invidious') ||
+      host.endsWith('.ggpht.com')
+    );
+  } catch {
+    return false;
+  }
+}
