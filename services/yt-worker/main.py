@@ -7,7 +7,7 @@ import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, parse_qs
 
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -84,7 +84,64 @@ def cleanup_dir(path: str):
     shutil.rmtree(path, ignore_errors=True)
 
 
+def get_content_length(url: str) -> Optional[int]:
+    try:
+        qs = parse_qs(urlparse(url).query)
+        if "clen" in qs and qs["clen"]:
+            val = int(qs["clen"][0])
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": BROWSER_UA, "Range": "bytes=0-0"}
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            cr = resp.headers.get("Content-Range", "")
+            if "/" in cr:
+                total = int(cr.split("/")[-1])
+                if total > 0:
+                    return total
+            cl = resp.headers.get("Content-Length")
+            if cl and int(cl) > 1:
+                return int(cl)
+    except Exception:
+        pass
+    return None
+
+
+def download_chunk(url: str, start: int, end: int) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER_UA,
+            "Range": f"bytes={start}-{end}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
+
+
 def download_to_file(url: str, dest_path: str):
+    total_size = get_content_length(url)
+    # Use multi-part Range requests (4MB chunks) to bypass YouTube's single-stream 60KB/s throttling!
+    if total_size and total_size > 1024 * 1024:
+        chunk_size = 4 * 1024 * 1024
+        ranges = []
+        pos = 0
+        while pos < total_size:
+            end = min(pos + chunk_size - 1, total_size - 1)
+            ranges.append((pos, end))
+            pos = end + 1
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(download_chunk, url, s, e) for s, e in ranges]
+            with open(dest_path, "wb") as out:
+                for fut in futures:
+                    out.write(fut.result())
+        return
+
     req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
     with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
         shutil.copyfileobj(resp, out, length=1024 * 256)
