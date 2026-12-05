@@ -11,7 +11,22 @@ import { detectBot } from '@/lib/security/bot-detector';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
 
+function buildDebugLog(error: any) {
+  return {
+    timestamp: new Date().toISOString(),
+    environment: process.env.VERCEL ? 'vercel-serverless' : 'local-node',
+    region: process.env.VERCEL_REGION || 'local',
+    videoId: error instanceof YouTubeExtractionError ? error.videoId : undefined,
+    errorMessage: error?.message || String(error),
+    attempts: error instanceof YouTubeExtractionError ? error.logs : [],
+  };
+}
+
 export async function POST(request: Request) {
+  const wantsStream = (request.headers.get('accept') || '').includes(
+    'text/event-stream'
+  );
+
   try {
     const body = await request.json();
     const { url, honeypot, timeTakenMs } = body;
@@ -64,26 +79,63 @@ export async function POST(request: Request) {
       );
     }
 
-    // 4. Extract info & formats (Primary ytdl + Piped Fallback)
-    const info = await getYouTubeVideoInfo(parsed.videoId);
+    const videoId = parsed.videoId;
 
+    // Stream real-time progress via SSE when requested by client UI
+    if (wantsStream) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          const send = (event: string, data: unknown) => {
+            controller.enqueue(
+              encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+            );
+          };
+
+          try {
+            send('progress', {
+              percent: 12,
+              message: 'URL YouTube valid. Menghubungi server ekstraksi...',
+            });
+            const info = await getYouTubeVideoInfo(videoId, (percent, message) => {
+              send('progress', { percent, message });
+            });
+            send('progress', { percent: 100, message: 'Ekstraksi berhasil!' });
+            send('result', info);
+          } catch (err: any) {
+            send('error', {
+              status: 500,
+              error:
+                err?.message ||
+                'Gagal memproses tautan YouTube. Silakan coba lagi.',
+              debugLog: buildDebugLog(err),
+            });
+          } finally {
+            controller.close();
+          }
+        },
+      });
+
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    }
+
+    // Standard JSON fallback
+    const info = await getYouTubeVideoInfo(videoId);
     return NextResponse.json(info);
   } catch (error: any) {
     console.error('Error in /api/yt/info:', error);
-    const debugLog = {
-      timestamp: new Date().toISOString(),
-      environment: process.env.VERCEL ? 'vercel-serverless' : 'local-node',
-      region: process.env.VERCEL_REGION || 'local',
-      videoId: error instanceof YouTubeExtractionError ? error.videoId : undefined,
-      errorMessage: error?.message || String(error),
-      attempts: error instanceof YouTubeExtractionError ? error.logs : [],
-    };
     return NextResponse.json(
       {
         error:
           error?.message ||
           'Gagal memproses tautan YouTube. Silakan coba lagi.',
-        debugLog,
+        debugLog: buildDebugLog(error),
       },
       { status: 500 }
     );

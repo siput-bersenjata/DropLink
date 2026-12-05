@@ -1,17 +1,20 @@
 import os
 import re
+import time
 import uuid
 import shutil
 import tempfile
+import threading
 import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Optional, Dict, Any
 from urllib.parse import quote, urlparse, parse_qs
 
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 import yt_dlp
 
 app = FastAPI(title="DropLink YouTube Lab Worker")
@@ -30,6 +33,17 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
+# In-memory mux jobs store (cleaned up after file delivery or 15 min TTL)
+MUX_JOBS: Dict[str, Dict[str, Any]] = {}
+JOBS_LOCK = threading.Lock()
+
+
+class MuxStartRequest(BaseModel):
+    video_url: str
+    audio_url: str
+    title: str = "youtube_video"
+    audio_is_mp4: bool = True
 
 
 def verify_secret(secret_header: Optional[str]):
@@ -84,6 +98,20 @@ def cleanup_dir(path: str):
     shutil.rmtree(path, ignore_errors=True)
 
 
+def cleanup_expired_jobs():
+    now = time.time()
+    to_delete = []
+    with JOBS_LOCK:
+        for jid, job in MUX_JOBS.items():
+            if now - job.get("created_at", now) > 900:
+                to_delete.append((jid, job.get("tmp_dir")))
+        for jid, _ in to_delete:
+            MUX_JOBS.pop(jid, None)
+    for _, tdir in to_delete:
+        if tdir:
+            cleanup_dir(tdir)
+
+
 def get_content_length(url: str) -> Optional[int]:
     try:
         qs = parse_qs(urlparse(url).query)
@@ -119,13 +147,12 @@ def download_chunk(url: str, start: int, end: int) -> bytes:
             "Range": f"bytes={start}-{end}",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=40) as resp:
         return resp.read()
 
 
-def download_to_file(url: str, dest_path: str):
+def download_to_file(url: str, dest_path: str, on_bytes=None):
     total_size = get_content_length(url)
-    # Use multi-part Range requests (4MB chunks) to bypass YouTube's single-stream 60KB/s throttling!
     if total_size and total_size > 1024 * 1024:
         chunk_size = 4 * 1024 * 1024
         ranges = []
@@ -139,12 +166,21 @@ def download_to_file(url: str, dest_path: str):
             futures = [pool.submit(download_chunk, url, s, e) for s, e in ranges]
             with open(dest_path, "wb") as out:
                 for fut in futures:
-                    out.write(fut.result())
+                    chunk_bytes = fut.result()
+                    out.write(chunk_bytes)
+                    if on_bytes:
+                        on_bytes(len(chunk_bytes))
         return
 
     req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
     with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out:
-        shutil.copyfileobj(resp, out, length=1024 * 256)
+        while True:
+            buf = resp.read(1024 * 256)
+            if not buf:
+                break
+            out.write(buf)
+            if on_bytes:
+                on_bytes(len(buf))
 
 
 def get_base_ydl_opts(tmp_dir: Optional[str] = None) -> dict:
@@ -287,6 +323,173 @@ def get_info(
     }
 
 
+def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_is_mp4: bool):
+    tmp_dir = tempfile.mkdtemp(prefix="droplink_mux_")
+    vid_file = os.path.join(tmp_dir, "video.bin")
+    aud_file = os.path.join(tmp_dir, "audio.bin")
+    out_file = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.mp4")
+
+    with JOBS_LOCK:
+        MUX_JOBS[job_id]["tmp_dir"] = tmp_dir
+        MUX_JOBS[job_id]["phase"] = "Menghitung ukuran stream..."
+        MUX_JOBS[job_id]["progress"] = 3
+
+    try:
+        v_len = get_content_length(video_url) or 0
+        a_len = get_content_length(audio_url) or 0
+        total_bytes = v_len + a_len
+        dl_lock = threading.Lock()
+        dl_state = {"bytes": 0}
+
+        with JOBS_LOCK:
+            MUX_JOBS[job_id]["total_bytes"] = total_bytes
+            MUX_JOBS[job_id]["phase"] = "Mengunduh video & suara dari YouTube..."
+            MUX_JOBS[job_id]["progress"] = 5
+
+        def on_bytes(n: int):
+            with dl_lock:
+                dl_state["bytes"] += n
+                cur = dl_state["bytes"]
+            with JOBS_LOCK:
+                if job_id in MUX_JOBS:
+                    MUX_JOBS[job_id]["downloaded_bytes"] = cur
+                    if total_bytes > 0:
+                        pct = min(75, 5 + int((cur / total_bytes) * 70))
+                        MUX_JOBS[job_id]["progress"] = pct
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_vid = pool.submit(download_to_file, video_url, vid_file, on_bytes)
+            f_aud = pool.submit(download_to_file, audio_url, aud_file, on_bytes)
+            f_vid.result()
+            f_aud.result()
+
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["progress"] = 80
+                MUX_JOBS[job_id]["phase"] = "Menggabungkan video + suara (ffmpeg)..."
+
+        audio_codec_args = ["-c:a", "copy"] if audio_is_mp4 else ["-c:a", "aac", "-b:a", "192k"]
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            vid_file,
+            "-i",
+            aud_file,
+            "-c:v",
+            "copy",
+            *audio_codec_args,
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            out_file,
+        ]
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        if proc.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
+            raise RuntimeError(
+                f"ffmpeg mux failed: {proc.stderr[-400:] if proc.stderr else 'unknown error'}"
+            )
+
+        final_size = os.path.getsize(out_file)
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["status"] = "ready"
+                MUX_JOBS[job_id]["progress"] = 100
+                MUX_JOBS[job_id]["phase"] = "Siap dikirim ke browser!"
+                MUX_JOBS[job_id]["out_file"] = out_file
+                MUX_JOBS[job_id]["final_size"] = final_size
+    except Exception as e:
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["status"] = "error"
+                MUX_JOBS[job_id]["error"] = str(e)
+                MUX_JOBS[job_id]["phase"] = "Gagal menggabungkan video"
+        cleanup_dir(tmp_dir)
+
+
+@app.post("/mux-start")
+def start_mux_job(
+    body: MuxStartRequest,
+    x_worker_secret: Optional[str] = Header(default=None),
+):
+    verify_secret(x_worker_secret)
+    cleanup_expired_jobs()
+
+    if not is_allowed_stream_url(body.video_url) or not is_allowed_stream_url(body.audio_url):
+        raise HTTPException(status_code=400, detail="Stream URL tidak diizinkan.")
+
+    job_id = uuid.uuid4().hex
+    with JOBS_LOCK:
+        MUX_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "processing",
+            "progress": 1,
+            "phase": "Memulai antrean penggabungan...",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "final_size": 0,
+            "title": body.title,
+            "created_at": time.time(),
+            "error": None,
+        }
+
+    t = threading.Thread(
+        target=run_mux_job,
+        args=(job_id, body.video_url, body.audio_url, body.title, body.audio_is_mp4),
+        daemon=True,
+    )
+    t.start()
+    return {"job_id": job_id}
+
+
+@app.get("/mux-status/{job_id}")
+def get_mux_status(job_id: str):
+    with JOBS_LOCK:
+        job = MUX_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job tidak ditemukan atau kedaluwarsa.")
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "progress": job["progress"],
+            "phase": job["phase"],
+            "downloaded_bytes": job["downloaded_bytes"],
+            "total_bytes": job["total_bytes"],
+            "final_size": job["final_size"],
+            "error": job["error"],
+        }
+
+
+@app.get("/mux-file/{job_id}")
+def get_mux_file(job_id: str, background_tasks: BackgroundTasks):
+    with JOBS_LOCK:
+        job = MUX_JOBS.get(job_id)
+        if not job or job["status"] != "ready" or not job.get("out_file"):
+            raise HTTPException(status_code=404, detail="File hasil mux belum siap atau sudah kedaluwarsa.")
+        out_file = job["out_file"]
+        tmp_dir = job["tmp_dir"]
+        title = job["title"]
+
+    safe_name = sanitize_filename(title, "mp4")
+    encoded_name = quote(safe_name)
+
+    def cleanup_after():
+        with JOBS_LOCK:
+            MUX_JOBS.pop(job_id, None)
+        if tmp_dir:
+            cleanup_dir(tmp_dir)
+
+    background_tasks.add_task(cleanup_after)
+    return FileResponse(
+        path=out_file,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
+        },
+    )
+
+
 @app.get("/mux")
 def mux_streams(
     background_tasks: BackgroundTasks,
@@ -308,14 +511,12 @@ def mux_streams(
     out_file = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.mp4")
 
     try:
-        # Download video + audio in parallel to local temp files (much faster than ffmpeg HTTP)
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_vid = pool.submit(download_to_file, video_url, vid_file)
             f_aud = pool.submit(download_to_file, audio_url, aud_file)
             f_vid.result()
             f_aud.result()
 
-        # Copy video & copy audio directly when MP4+M4A (0% CPU, ~1-2 seconds!)
         audio_codec_args = ["-c:a", "copy"] if audio_is_mp4 else ["-c:a", "aac", "-b:a", "192k"]
         cmd = [
             "ffmpeg",
@@ -333,7 +534,7 @@ def mux_streams(
             out_file,
         ]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if proc.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
             raise HTTPException(
                 status_code=502,
@@ -376,108 +577,30 @@ def proxy_audio_stream(
     safe_name = sanitize_filename(title, safe_ext)
     encoded_name = quote(safe_name)
 
-    req = urllib.request.Request(audio_url, headers={"User-Agent": BROWSER_UA})
-    try:
-        resp = urllib.request.urlopen(req, timeout=60)
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Upstream audio fetch failed: {str(e)}")
-
+    total_size = get_content_length(audio_url)
     headers = {
         "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}",
         "Cache-Control": "no-store",
     }
-    clen = resp.headers.get("Content-Length")
-    if clen:
-        headers["Content-Length"] = clen
+    if total_size:
+        headers["Content-Length"] = str(total_size)
 
     def iter_chunks():
-        try:
+        if total_size and total_size > 1024 * 1024:
+            chunk_size = 4 * 1024 * 1024
+            pos = 0
+            while pos < total_size:
+                end = min(pos + chunk_size - 1, total_size - 1)
+                yield download_chunk(audio_url, pos, end)
+                pos = end + 1
+            return
+
+        req = urllib.request.Request(audio_url, headers={"User-Agent": BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=60) as resp:
             while True:
                 chunk = resp.read(1024 * 128)
                 if not chunk:
                     break
                 yield chunk
-        finally:
-            resp.close()
 
     return StreamingResponse(iter_chunks(), media_type=media_type, headers=headers)
-
-
-@app.get("/download")
-def download_media(
-    background_tasks: BackgroundTasks,
-    url: str = Query(..., description="YouTube URL"),
-    mode: str = Query("video", pattern="^(video|audio)$"),
-    height: int = Query(720, ge=144, le=4320),
-    ext: str = Query("mp4", pattern="^(mp4|mp3|m4a)$"),
-    bitrate: int = Query(192, ge=64, le=320),
-    title: str = Query("youtube_media"),
-    secret: Optional[str] = Query(default=None),
-    x_worker_secret: Optional[str] = Header(default=None),
-):
-    verify_secret(x_worker_secret or secret)
-
-    tmp_dir = tempfile.mkdtemp(prefix="droplink_yt_")
-    out_template = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.%(ext)s")
-
-    if mode == "video":
-        fmt_selector = f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
-        ydl_opts = {
-            **get_base_ydl_opts(tmp_dir),
-            "format": fmt_selector,
-            "merge_output_format": "mp4",
-            "outtmpl": out_template,
-            "postprocessors": [
-                {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"}
-            ],
-        }
-        final_ext = "mp4"
-        media_type = "video/mp4"
-    else:
-        audio_codec = "m4a" if ext == "m4a" else "mp3"
-        ydl_opts = {
-            **get_base_ydl_opts(tmp_dir),
-            "format": "bestaudio/best",
-            "outtmpl": out_template,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": audio_codec,
-                    "preferredquality": str(bitrate),
-                }
-            ],
-        }
-        final_ext = audio_codec
-        media_type = "audio/mp4" if audio_codec == "m4a" else "audio/mpeg"
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
-
-        files = os.listdir(tmp_dir)
-        valid_files = [f for f in files if f != "cookies.txt"]
-        if not valid_files:
-            raise HTTPException(status_code=500, detail="File hasil download kosong.")
-
-        target_file = None
-        for f in valid_files:
-            if f.endswith(f".{final_ext}"):
-                target_file = os.path.join(tmp_dir, f)
-                break
-        if not target_file:
-            target_file = os.path.join(tmp_dir, valid_files[0])
-
-        safe_name = sanitize_filename(title, final_ext)
-        encoded_name = quote(safe_name)
-
-        background_tasks.add_task(cleanup_dir, tmp_dir)
-        return FileResponse(
-            path=target_file,
-            media_type=media_type,
-            headers={
-                "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
-            },
-        )
-    except Exception as e:
-        cleanup_dir(tmp_dir)
-        raise HTTPException(status_code=500, detail=f"Download worker error: {str(e)}")

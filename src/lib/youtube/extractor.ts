@@ -235,14 +235,20 @@ async function extractViaPipedFallback(
   );
 }
 
+export type ExtractionProgressCallback = (percent: number, message: string) => void;
+
 export async function getYouTubeVideoInfo(
-  videoId: string
+  videoId: string,
+  onProgress?: ExtractionProgressCallback
 ): Promise<YouTubeVideoInfo> {
   const logs: EngineAttemptLog[] = [];
 
+  onProgress?.(25, 'Menguji mesin ekstraksi utama (YouTube InnerTube)...');
   const t0 = Date.now();
   try {
-    return await extractViaYtdl(videoId);
+    const info = await extractViaYtdl(videoId);
+    onProgress?.(95, 'Menyusun daftar resolusi video & audio...');
+    return info;
   } catch (ytdlErr: any) {
     const causeMsg = ytdlErr?.cause?.message
       ? ` [cause: ${ytdlErr.cause.message}]`
@@ -261,6 +267,7 @@ export async function getYouTubeVideoInfo(
     });
     console.warn('Primary ytdl extraction failed, trying cloud engines in parallel:', ytdlErr);
 
+    onProgress?.(45, 'Mencoba server Invidious & Piped Cloud...');
     const tInv = Date.now();
     const tPiped = Date.now();
 

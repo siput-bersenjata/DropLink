@@ -29,7 +29,11 @@ import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
 import BotBlockedModal from '@/components/security/BotBlockedModal';
 import { extractAudioFromVideoProxy } from '@/lib/youtube/audio-extractor';
-import { extractYouTubeVideoId } from '@/lib/youtube/validator';
+import {
+  extractYouTubeVideoId,
+  sanitizeDownloadFilename,
+} from '@/lib/youtube/validator';
+import { formatBytes } from '@/lib/validation/file-validator';
 import { fetchYouTubeInfoFromBrowser } from '@/lib/youtube/client-fallback';
 import {
   getFilteredAndSortedVideos,
@@ -58,6 +62,8 @@ const YT_WORKER_URL =
 export default function YouTubeLabPage() {
   const [urlInput, setUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [extractProgress, setExtractProgress] = useState(0);
+  const [extractPhase, setExtractPhase] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorLog, setErrorLog] = useState<string | null>(null);
   const [copiedError, setCopiedError] = useState(false);
@@ -66,6 +72,16 @@ export default function YouTubeLabPage() {
   const [videoSort, setVideoSort] = useState<VideoSortOrder>('best');
   const [audioFormatFilter, setAudioFormatFilter] = useState<AudioFormatFilter>('all');
   const [audioSort, setAudioSort] = useState<AudioSortOrder>('best');
+
+  // Real-time download / muxing progress state
+  const [activeDownload, setActiveDownload] = useState<{
+    formatId: string;
+    label: string;
+    progress: number;
+    phase: string;
+    downloadedBytes: number;
+    totalBytes: number;
+  } | null>(null);
 
   // Security states
   const [honeypot, setHoneypot] = useState('');
@@ -142,6 +158,8 @@ export default function YouTubeLabPage() {
     }
 
     setLoading(true);
+    setExtractProgress(5);
+    setExtractPhase('Memulai validasi tautan YouTube...');
     setErrorMsg(null);
     setErrorLog(null);
     setCopiedError(false);
@@ -150,7 +168,10 @@ export default function YouTubeLabPage() {
     try {
       const res = await fetch('/api/yt/info', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
         body: JSON.stringify({
           url: urlToCheck,
           honeypot,
@@ -158,9 +179,11 @@ export default function YouTubeLabPage() {
         }),
       });
 
-      const data = await res.json();
+      const contentType = res.headers.get('content-type') || '';
 
-      if (!res.ok || data.isBotBlocked) {
+      // Handle immediate non-SSE errors (bot block, 400 validation, etc.)
+      if (!contentType.includes('text/event-stream')) {
+        const data = await res.json();
         if (data.isBotBlocked || res.status === 403 || res.status === 429) {
           setIsRateLimit(Boolean(data.isRateLimit || res.status === 429));
           setBotBlockedMsg(
@@ -169,53 +192,112 @@ export default function YouTubeLabPage() {
           setBotBlockedOpen(true);
           return;
         }
-        // Server failed (e.g. cloud datacenter IP blocked by YouTube).
-        // Automatically attempt Browser-Side CORS Fallback from the user's residential IP!
-        const parsedUrl = extractYouTubeVideoId(urlToCheck);
-        if (parsedUrl.valid && parsedUrl.videoId && res.status >= 500) {
-          const browserResult = await fetchYouTubeInfoFromBrowser(parsedUrl.videoId);
-          if ('info' in browserResult) {
-            setVideoInfo(browserResult.info);
-            saveToLabHistory(browserResult.info, urlToCheck);
-            if (browserResult.info.videoFormats?.length > 0) {
-              setActiveTab('video');
-            } else if (browserResult.info.audioFormats?.length > 0) {
-              setActiveTab('audio');
-            }
-            return;
-          }
-
-          const logPayload = {
-            ...(data.debugLog || {
-              timestamp: new Date().toISOString(),
-              httpStatus: res.status,
-              url: urlToCheck,
-              error: data.error || 'Unknown API error',
-            }),
-            browserFallbackError: browserResult.error,
+        if (!res.ok) {
+          const logPayload = data.debugLog || {
+            timestamp: new Date().toISOString(),
+            httpStatus: res.status,
+            url: urlToCheck,
+            error: data.error || 'Unknown API error',
           };
           setErrorLog(JSON.stringify(logPayload, null, 2));
           throw new Error(data.error || 'Gagal mengambil informasi video YouTube.');
         }
 
-        const logPayload = data.debugLog || {
-          timestamp: new Date().toISOString(),
-          httpStatus: res.status,
-          url: urlToCheck,
-          error: data.error || 'Unknown API error',
-        };
-        setErrorLog(JSON.stringify(logPayload, null, 2));
-        throw new Error(data.error || 'Gagal mengambil informasi video YouTube.');
+        setExtractProgress(100);
+        setExtractPhase('Selesai!');
+        setVideoInfo(data);
+        saveToLabHistory(data, urlToCheck);
+        setActiveTab(data.videoFormats?.length > 0 ? 'video' : 'audio');
+        return;
       }
 
-      setVideoInfo(data);
-      saveToLabHistory(data, urlToCheck);
+      // Parse real-time SSE stream from /api/yt/info
+      if (!res.body) throw new Error('Stream respons server kosong.');
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sseResult: YouTubeVideoInfo | null = null;
+      let sseError: any = null;
 
-      // Default to video tab if video formats exist, otherwise audio
-      if (data.videoFormats?.length > 0) {
-        setActiveTab('video');
-      } else if (data.audioFormats?.length > 0) {
-        setActiveTab('audio');
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const blocks = buffer.split('\n\n');
+        buffer = blocks.pop() || '';
+
+        for (const block of blocks) {
+          const lines = block.split('\n');
+          let eventName = 'message';
+          let dataLine = '';
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const payload = JSON.parse(dataLine);
+
+          if (eventName === 'progress') {
+            setExtractProgress(payload.percent ?? 50);
+            setExtractPhase(payload.message || 'Memproses...');
+          } else if (eventName === 'result') {
+            sseResult = payload;
+          } else if (eventName === 'error') {
+            sseError = payload;
+          }
+        }
+      }
+
+      if (sseResult) {
+        setExtractProgress(100);
+        setExtractPhase('Ekstraksi berhasil!');
+        setVideoInfo(sseResult);
+        saveToLabHistory(sseResult, urlToCheck);
+        if (sseResult.videoFormats?.length > 0) setActiveTab('video');
+        else if (sseResult.audioFormats?.length > 0) setActiveTab('audio');
+        return;
+      }
+
+      if (sseError) {
+        // Server failed (e.g. cloud datacenter IP blocked by YouTube).
+        // Automatically attempt Browser-Side CORS Fallback with real-time progress!
+        const parsedUrl = extractYouTubeVideoId(urlToCheck);
+        if (parsedUrl.valid && parsedUrl.videoId) {
+          const browserResult = await fetchYouTubeInfoFromBrowser(
+            parsedUrl.videoId,
+            (pct, msg) => {
+              setExtractProgress(pct);
+              setExtractPhase(msg);
+            }
+          );
+          if ('info' in browserResult) {
+            setExtractProgress(100);
+            setExtractPhase('Selesai melalui Browser Direct Bypass!');
+            setVideoInfo(browserResult.info);
+            saveToLabHistory(browserResult.info, urlToCheck);
+            if (browserResult.info.videoFormats?.length > 0) setActiveTab('video');
+            else if (browserResult.info.audioFormats?.length > 0) setActiveTab('audio');
+            return;
+          }
+
+          const logPayload = {
+            ...(sseError.debugLog || {
+              timestamp: new Date().toISOString(),
+              httpStatus: sseError.status || 500,
+              url: urlToCheck,
+              error: sseError.error || 'Unknown API error',
+            }),
+            browserFallbackError: browserResult.error,
+          };
+          setErrorLog(JSON.stringify(logPayload, null, 2));
+          throw new Error(sseError.error || 'Gagal mengambil informasi video YouTube.');
+        }
+
+        if (sseError.debugLog) {
+          setErrorLog(JSON.stringify(sseError.debugLog, null, 2));
+        }
+        throw new Error(sseError.error || 'Gagal mengambil informasi video YouTube.');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Terjadi kesalahan saat memproses link YouTube.');
@@ -296,6 +378,195 @@ export default function YouTubeLabPage() {
       ext: fmt.container || (fmt.type === 'audio' ? 'm4a' : 'mp4'),
     });
     return `/api/yt/download?${params.toString()}`;
+  };
+
+  const triggerBlobSave = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
+  const streamToBrowserWithProgress = async (
+    downloadUrl: string,
+    filename: string,
+    formatId: string,
+    label: string,
+    basePercent = 0,
+    spanPercent = 100
+  ) => {
+    const res = await fetch(downloadUrl);
+    if (!res.ok) {
+      throw new Error(`Unduhan gagal (HTTP ${res.status}).`);
+    }
+    const total = Number(res.headers.get('content-length') || 0);
+    if (!res.body) {
+      const blob = await res.blob();
+      triggerBlobSave(blob, filename);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        received += value.byteLength;
+        const ratio = total > 0 ? Math.min(1, received / total) : 0.5;
+        const pct = Math.min(100, Math.round(basePercent + ratio * spanPercent));
+        setActiveDownload({
+          formatId,
+          label,
+          progress: pct,
+          phase: `Mengunduh ke perangkat...`,
+          downloadedBytes: received,
+          totalBytes: total,
+        });
+      }
+    }
+
+    const blob = new Blob(chunks as BlobPart[], {
+      type: res.headers.get('content-type') || 'application/octet-stream',
+    });
+    setActiveDownload({
+      formatId,
+      label,
+      progress: 100,
+      phase: 'Selesai! Menyimpan file...',
+      downloadedBytes: received,
+      totalBytes: total || received,
+    });
+    triggerBlobSave(blob, filename);
+  };
+
+  const handleDownloadFormat = async (fmt: YouTubeFormatOption) => {
+    if (!videoInfo || activeDownload) return;
+    setErrorMsg(null);
+    const label = `${fmt.qualityLabel} (${fmt.container.toUpperCase()})`;
+
+    try {
+      // Case 1: Video requires Railway ffmpeg auto-muxing -> poll REAL server progress!
+      if (fmt.type === 'video' && !fmt.hasAudio && bestMuxAudio && YT_WORKER_URL) {
+        setActiveDownload({
+          formatId: fmt.id,
+          label,
+          progress: 2,
+          phase: 'Mengirim tugas penggabungan ke server Railway...',
+          downloadedBytes: 0,
+          totalBytes: fmt.contentLength || 0,
+        });
+
+        const startRes = await fetch(`${YT_WORKER_URL}/mux-start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            video_url: fmt.directUrl,
+            audio_url: bestMuxAudio.directUrl,
+            title: videoInfo.title,
+            audio_is_mp4: bestMuxAudio.container === 'm4a',
+          }),
+        });
+
+        if (!startRes.ok) {
+          throw new Error(`Gagal memulai worker Railway (HTTP ${startRes.status}).`);
+        }
+
+        const { job_id } = await startRes.json();
+
+        // Poll real job status every 500ms
+        let finalSize = 0;
+        while (true) {
+          await new Promise((r) => setTimeout(r, 500));
+          const stRes = await fetch(`${YT_WORKER_URL}/mux-status/${job_id}`);
+          if (!stRes.ok) throw new Error('Gagal memeriksa status penggabungan.');
+          const st = await stRes.json();
+
+          if (st.status === 'error') {
+            throw new Error(st.error || 'Gagal menggabungkan video & suara.');
+          }
+
+          if (st.status === 'ready') {
+            finalSize = st.final_size || 0;
+            break;
+          }
+
+          // Map server progress (0-100) to overall phase (0-80%) when streaming to browser,
+          // or (0-98%) for very large files handed directly to browser disk manager
+          const mappedPct = Math.min(82, Math.round((st.progress || 0) * 0.82));
+          setActiveDownload({
+            formatId: fmt.id,
+            label,
+            progress: mappedPct,
+            phase: st.phase || 'Memproses...',
+            downloadedBytes: st.downloaded_bytes || 0,
+            totalBytes: st.total_bytes || 0,
+          });
+        }
+
+        const fileUrl = `${YT_WORKER_URL}/mux-file/${job_id}`;
+        const safeName = sanitizeDownloadFilename(videoInfo.title, 'mp4');
+
+        // For files <= 220 MB, stream via ReadableStream so browser transfer shows real 82%->100%
+        if (finalSize > 0 && finalSize <= 220 * 1024 * 1024) {
+          await streamToBrowserWithProgress(
+            fileUrl,
+            safeName,
+            fmt.id,
+            label,
+            82,
+            18
+          );
+        } else {
+          setActiveDownload({
+            formatId: fmt.id,
+            label,
+            progress: 100,
+            phase: 'Siap! Mengunduh langsung via Download Manager browser...',
+            downloadedBytes: finalSize,
+            totalBytes: finalSize,
+          });
+          const a = document.createElement('a');
+          a.href = fileUrl;
+          a.download = safeName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }
+
+        setTimeout(() => setActiveDownload(null), 2500);
+        return;
+      }
+
+      // Case 2: Direct audio or progressive video -> stream bytes with real % progress!
+      const downloadUrl = buildDownloadHref(fmt);
+      const safeName = sanitizeDownloadFilename(
+        videoInfo.title,
+        fmt.container || (fmt.type === 'audio' ? 'm4a' : 'mp4')
+      );
+
+      setActiveDownload({
+        formatId: fmt.id,
+        label,
+        progress: 1,
+        phase: 'Menghubungkan stream unduhan...',
+        downloadedBytes: 0,
+        totalBytes: fmt.contentLength || 0,
+      });
+
+      await streamToBrowserWithProgress(downloadUrl, safeName, fmt.id, label, 0, 100);
+      setTimeout(() => setActiveDownload(null), 2500);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal mengunduh media.');
+      setActiveDownload(null);
+    }
   };
 
   const fallbackAudioSource = videoInfo?.videoFormats?.find((f) => f.hasAudio);
@@ -417,7 +688,7 @@ export default function YouTubeLabPage() {
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Memproses...</span>
+                    <span>{extractProgress}%</span>
                   </>
                 ) : (
                   <>
@@ -428,6 +699,27 @@ export default function YouTubeLabPage() {
               </button>
             </div>
           </div>
+
+          {/* Real-Time Extraction Progress Bar */}
+          {loading && (
+            <div className="mt-4 bg-blue-50/80 border border-blue-200/80 rounded-2xl p-4 shadow-sm animate-in fade-in">
+              <div className="flex items-center justify-between text-xs font-bold text-blue-900 mb-2">
+                <span className="flex items-center gap-2 truncate pr-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-blue-600 flex-shrink-0" />
+                  <span className="truncate">{extractPhase || 'Memproses tautan...'}</span>
+                </span>
+                <span className="font-mono text-blue-700 font-black flex-shrink-0">
+                  {extractProgress}%
+                </span>
+              </div>
+              <div className="w-full bg-blue-200/70 rounded-full h-2.5 overflow-hidden">
+                <div
+                  className="bg-gradient-to-r from-blue-600 to-indigo-600 h-2.5 rounded-full transition-all duration-300"
+                  style={{ width: `${extractProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {errorMsg && (
             <div className="mt-4 flex items-start gap-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-2xl p-3.5 shadow-sm animate-in fade-in">
@@ -536,6 +828,35 @@ export default function YouTubeLabPage() {
                 )}
               </div>
             </div>
+
+            {/* Active Real-Time Download / Mux Progress Banner */}
+            {activeDownload && (
+              <div className="mx-5 sm:mx-6 mt-4 bg-gradient-to-r from-blue-50 to-emerald-50 border border-blue-200 rounded-2xl p-4 shadow-sm animate-in fade-in">
+                <div className="flex items-center justify-between gap-2 text-xs font-extrabold text-slate-800 mb-1.5">
+                  <span className="flex items-center gap-2 truncate">
+                    <Loader2 className="w-4 h-4 animate-spin text-blue-600 flex-shrink-0" />
+                    <span className="truncate">
+                      {activeDownload.label} — {activeDownload.phase}
+                    </span>
+                  </span>
+                  <span className="font-mono text-blue-700 flex-shrink-0">
+                    {activeDownload.progress}%
+                  </span>
+                </div>
+                <div className="w-full bg-slate-200/80 rounded-full h-2.5 overflow-hidden mb-1.5">
+                  <div
+                    className="bg-gradient-to-r from-blue-600 to-emerald-500 h-2.5 rounded-full transition-all duration-300"
+                    style={{ width: `${activeDownload.progress}%` }}
+                  />
+                </div>
+                {activeDownload.totalBytes > 0 && (
+                  <p className="text-[11px] font-mono text-slate-600 text-right">
+                    {formatBytes(activeDownload.downloadedBytes)} /{' '}
+                    {formatBytes(activeDownload.totalBytes)}
+                  </p>
+                )}
+              </div>
+            )}
 
             {/* Format Tabs: Video vs Audio Only */}
             <div className="px-5 sm:px-6 pt-4 border-b border-slate-100 flex items-center gap-2">
@@ -660,13 +981,30 @@ export default function YouTubeLabPage() {
                           </div>
                         </div>
 
-                        <a
-                          href={buildDownloadHref(fmt)}
-                          className="flex-shrink-0 inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#1d4ed8] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadFormat(fmt)}
+                          disabled={Boolean(activeDownload)}
+                          className={`flex-shrink-0 inline-flex items-center gap-1.5 text-white font-bold text-xs px-4 py-2.5 rounded-xl transition-all ${
+                            activeDownload?.formatId === fmt.id
+                              ? 'bg-indigo-600 cursor-wait shadow-sm'
+                              : activeDownload
+                              ? 'bg-slate-300 text-slate-500 cursor-not-allowed shadow-none'
+                              : 'bg-blue-600 hover:bg-blue-700 shadow-[0_3px_0_0_#1d4ed8] hover:translate-y-0.5 active:translate-y-1 active:shadow-none'
+                          }`}
                         >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Unduh</span>
-                        </a>
+                          {activeDownload?.formatId === fmt.id ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>{activeDownload.progress}%</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Unduh</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     ))
                   )}
@@ -813,13 +1151,30 @@ export default function YouTubeLabPage() {
                           </div>
                         </div>
 
-                        <a
-                          href={buildDownloadHref(fmt)}
-                          className="flex-shrink-0 inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadFormat(fmt)}
+                          disabled={Boolean(activeDownload)}
+                          className={`flex-shrink-0 inline-flex items-center gap-1.5 text-white font-bold text-xs px-4 py-2.5 rounded-xl transition-all ${
+                            activeDownload?.formatId === fmt.id
+                              ? 'bg-emerald-700 cursor-wait shadow-sm'
+                              : activeDownload
+                              ? 'bg-slate-300 text-slate-500 cursor-not-allowed shadow-none'
+                              : 'bg-emerald-600 hover:bg-emerald-700 shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none'
+                          }`}
                         >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Unduh Audio</span>
-                        </a>
+                          {activeDownload?.formatId === fmt.id ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>{activeDownload.progress}%</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Unduh Audio</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     ))
                   )}
