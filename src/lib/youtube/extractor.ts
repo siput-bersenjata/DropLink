@@ -29,6 +29,26 @@ export interface YouTubeVideoInfo {
   engineUsed: 'ytdl' | 'invidious-fallback' | 'piped-fallback' | 'hybrid-cloud';
 }
 
+export interface EngineAttemptLog {
+  engine: string;
+  target?: string;
+  status: 'ok' | 'failed';
+  message: string;
+  durationMs: number;
+}
+
+export class YouTubeExtractionError extends Error {
+  public readonly logs: EngineAttemptLog[];
+  public readonly videoId: string;
+
+  constructor(message: string, videoId: string, logs: EngineAttemptLog[]) {
+    super(message);
+    this.name = 'YouTubeExtractionError';
+    this.videoId = videoId;
+    this.logs = logs;
+  }
+}
+
 const STATIC_INVIDIOUS_INSTANCES = [
   'https://yt.chocolatemoo53.com',
   'https://inv.nadeko.net',
@@ -462,15 +482,72 @@ async function extractViaPipedFallback(
 export async function getYouTubeVideoInfo(
   videoId: string
 ): Promise<YouTubeVideoInfo> {
+  const logs: EngineAttemptLog[] = [];
+
+  const t0 = Date.now();
   try {
     return await extractViaYtdl(videoId);
-  } catch (ytdlErr) {
+  } catch (ytdlErr: any) {
+    logs.push({
+      engine: 'ytdl',
+      target: 'youtube.com/youtubei',
+      status: 'failed',
+      message: ytdlErr?.message || String(ytdlErr),
+      durationMs: Date.now() - t0,
+    });
     console.warn('Primary ytdl extraction failed, trying cloud engines in parallel:', ytdlErr);
+
+    const tInv = Date.now();
+    const tPiped = Date.now();
 
     const [invRes, pipedRes] = await Promise.allSettled([
       extractViaInvidiousFallback(videoId),
       extractViaPipedFallback(videoId),
     ]);
+
+    if (invRes.status === 'rejected') {
+      const reason = invRes.reason;
+      const errMsg =
+        reason instanceof AggregateError
+          ? reason.errors.map((e: any) => e?.message || String(e)).join(' | ')
+          : reason?.message || String(reason);
+      logs.push({
+        engine: 'invidious-fallback',
+        target: STATIC_INVIDIOUS_INSTANCES.join(', '),
+        status: 'failed',
+        message: errMsg,
+        durationMs: Date.now() - tInv,
+      });
+    } else {
+      logs.push({
+        engine: 'invidious-fallback',
+        status: 'ok',
+        message: `Found ${invRes.value.videoFormats.length} video, ${invRes.value.audioFormats.length} audio`,
+        durationMs: Date.now() - tInv,
+      });
+    }
+
+    if (pipedRes.status === 'rejected') {
+      const reason = pipedRes.reason;
+      const errMsg =
+        reason instanceof AggregateError
+          ? reason.errors.map((e: any) => e?.message || String(e)).join(' | ')
+          : reason?.message || String(reason);
+      logs.push({
+        engine: 'piped-fallback',
+        target: PIPED_INSTANCES.join(', '),
+        status: 'failed',
+        message: errMsg,
+        durationMs: Date.now() - tPiped,
+      });
+    } else {
+      logs.push({
+        engine: 'piped-fallback',
+        status: 'ok',
+        message: `Found ${pipedRes.value.videoFormats.length} video, ${pipedRes.value.audioFormats.length} audio`,
+        durationMs: Date.now() - tPiped,
+      });
+    }
 
     const invData = invRes.status === 'fulfilled' ? invRes.value : null;
     const pipedData = pipedRes.status === 'fulfilled' ? pipedRes.value : null;
@@ -497,14 +574,11 @@ export async function getYouTubeVideoInfo(
     if (pipedData) return pipedData;
 
     const oembed = await fetchOEmbedMetadata(videoId);
-    if (oembed) {
-      throw new Error(
-        `Video "${oembed.title}" ditemukan, namun semua server ekstraksi sedang dibatasi oleh YouTube saat ini. Coba lagi beberapa saat.`
-      );
-    }
-    throw new Error(
-      'Gagal mengambil informasi video YouTube. Pastikan link valid, video tidak bersifat privat, dan tidak dibatasi usia.'
-    );
+    const msg = oembed
+      ? `Video "${oembed.title}" ditemukan, namun semua server ekstraksi sedang dibatasi oleh YouTube saat ini. Coba lagi beberapa saat.`
+      : 'Gagal mengambil informasi video YouTube. Pastikan link valid, video tidak bersifat privat, dan tidak dibatasi usia.';
+
+    throw new YouTubeExtractionError(msg, videoId, logs);
   }
 }
 

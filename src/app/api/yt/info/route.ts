@@ -1,6 +1,9 @@
 import { NextResponse } from 'next/server';
 import { extractYouTubeVideoId } from '@/lib/youtube/validator';
-import { getYouTubeVideoInfo } from '@/lib/youtube/extractor';
+import {
+  getYouTubeVideoInfo,
+  YouTubeExtractionError,
+} from '@/lib/youtube/extractor';
 import { extractClientIp } from '@/lib/audit/device-logger';
 import { checkRateLimit } from '@/lib/security/rate-limiter';
 import { detectBot } from '@/lib/security/bot-detector';
@@ -67,11 +70,20 @@ export async function POST(request: Request) {
     return NextResponse.json(info);
   } catch (error: any) {
     console.error('Error in /api/yt/info:', error);
+    const debugLog = {
+      timestamp: new Date().toISOString(),
+      environment: process.env.VERCEL ? 'vercel-serverless' : 'local-node',
+      region: process.env.VERCEL_REGION || 'local',
+      videoId: error instanceof YouTubeExtractionError ? error.videoId : undefined,
+      errorMessage: error?.message || String(error),
+      attempts: error instanceof YouTubeExtractionError ? error.logs : [],
+    };
     return NextResponse.json(
       {
         error:
           error?.message ||
           'Gagal memproses tautan YouTube. Silakan coba lagi.',
+        debugLog,
       },
       { status: 500 }
     );

@@ -18,6 +18,9 @@ import {
   FlaskConical,
   History,
   Trash2,
+  Copy,
+  Check,
+  Terminal,
 } from 'lucide-react';
 import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
@@ -40,6 +43,8 @@ export default function YouTubeLabPage() {
   const [urlInput, setUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorLog, setErrorLog] = useState<string | null>(null);
+  const [copiedError, setCopiedError] = useState(false);
   const [videoInfo, setVideoInfo] = useState<YouTubeVideoInfo | null>(null);
   const [activeTab, setActiveTab] = useState<'video' | 'audio'>('video');
 
@@ -119,6 +124,8 @@ export default function YouTubeLabPage() {
 
     setLoading(true);
     setErrorMsg(null);
+    setErrorLog(null);
+    setCopiedError(false);
     setVideoInfo(null);
 
     try {
@@ -143,6 +150,13 @@ export default function YouTubeLabPage() {
           setBotBlockedOpen(true);
           return;
         }
+        const logPayload = data.debugLog || {
+          timestamp: new Date().toISOString(),
+          httpStatus: res.status,
+          url: urlToCheck,
+          error: data.error || 'Unknown API error',
+        };
+        setErrorLog(JSON.stringify(logPayload, null, 2));
         throw new Error(data.error || 'Gagal mengambil informasi video YouTube.');
       }
 
@@ -157,8 +171,32 @@ export default function YouTubeLabPage() {
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Terjadi kesalahan saat memproses link YouTube.');
+      setErrorLog((prev) =>
+        prev
+          ? prev
+          : JSON.stringify(
+              {
+                timestamp: new Date().toISOString(),
+                url: urlToCheck,
+                error: err?.message || String(err),
+              },
+              null,
+              2
+            )
+      );
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleCopyErrorLog = async () => {
+    if (!errorLog) return;
+    try {
+      await navigator.clipboard.writeText(errorLog);
+      setCopiedError(true);
+      setTimeout(() => setCopiedError(false), 2500);
+    } catch {
+      // Fallback
     }
   };
 
@@ -310,6 +348,59 @@ export default function YouTubeLabPage() {
             </div>
           )}
         </section>
+
+        {/* Dedicated Copyable Error Log Card */}
+        {errorLog && (
+          <section className="w-full max-w-2xl mx-auto bg-slate-900 text-slate-100 rounded-3xl border border-slate-800 shadow-[0_20px_50px_rgba(15,23,42,0.25)] p-5 sm:p-6 mb-8 animate-in fade-in zoom-in-95 duration-200">
+            <div className="flex items-center justify-between gap-3 mb-3 pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-rose-500/20 border border-rose-500/30 text-rose-400 flex items-center justify-center">
+                  <Terminal className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-xs sm:text-sm font-extrabold text-white">
+                    Log Debug Error
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Salin log ini untuk memudahkan analisa perbaikan
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopyErrorLog}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-sm transition-all active:scale-95"
+                >
+                  {copiedError ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-200" />
+                      <span>Tersalin!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Salin Error</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setErrorLog(null)}
+                  className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors"
+                  title="Tutup log"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <pre className="bg-slate-950/80 border border-slate-800/90 rounded-2xl p-3.5 text-[11px] leading-relaxed font-mono text-rose-200 overflow-x-auto max-h-60 select-all">
+              {errorLog}
+            </pre>
+          </section>
+        )}
 
         {/* Extracted Video Result Card */}
         {videoInfo && (
