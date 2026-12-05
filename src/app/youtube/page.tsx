@@ -312,6 +312,8 @@ export default function YouTubeLabPage() {
                 <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 mb-2">
                   {videoInfo.engineUsed === 'ytdl'
                     ? 'Direct YouTube Stream'
+                    : videoInfo.engineUsed === 'hybrid-cloud'
+                    ? 'Hybrid Cloud Engine'
                     : videoInfo.engineUsed === 'invidious-fallback'
                     ? 'Invidious Cloud Engine'
                     : 'Piped Cloud Engine'}
