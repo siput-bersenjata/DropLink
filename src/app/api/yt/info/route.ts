@@ -6,6 +6,7 @@ import { checkRateLimit } from '@/lib/security/rate-limiter';
 import { detectBot } from '@/lib/security/bot-detector';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
 
 export async function POST(request: Request) {
   try {

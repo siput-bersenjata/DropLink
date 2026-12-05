@@ -1,4 +1,4 @@
-import { Ytdl } from '@distube/ytdl-core';
+import { Ytdl, Client, DEFAULT_CLIENTS } from '@distube/ytdl-core';
 import { formatBytes } from '@/lib/validation/file-validator';
 
 export interface YouTubeFormatOption {
@@ -14,7 +14,7 @@ export interface YouTubeFormatOption {
   sizeFormatted: string;
   codec?: string;
   directUrl: string;
-  source: 'ytdl' | 'piped';
+  source: 'ytdl' | 'invidious' | 'piped';
 }
 
 export interface YouTubeVideoInfo {
@@ -26,14 +26,19 @@ export interface YouTubeVideoInfo {
   thumbnailUrl: string;
   videoFormats: YouTubeFormatOption[];
   audioFormats: YouTubeFormatOption[];
-  engineUsed: 'ytdl' | 'piped-fallback';
+  engineUsed: 'ytdl' | 'invidious-fallback' | 'piped-fallback';
 }
+
+const STATIC_INVIDIOUS_INSTANCES = [
+  'https://yt.chocolatemoo53.com',
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+];
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
   'https://pipedapi.adminforge.de',
   'https://api.piped.private.coffee',
-  'https://pipedapi.in.projectsegfau.lt',
 ];
 
 export function formatDuration(seconds: number): string {
@@ -89,7 +94,6 @@ function deduplicateVideoFormats(
   }
 
   return Array.from(map.values()).sort((a, b) => {
-    // Prefer formats with audio first when resolutions match, otherwise sort by resolution desc
     const resDiff =
       parseResolutionNumber(b.qualityLabel) - parseResolutionNumber(a.qualityLabel);
     if (resDiff !== 0) return resDiff;
@@ -118,7 +122,9 @@ function deduplicateAudioFormats(
 
 async function extractViaYtdl(videoId: string): Promise<YouTubeVideoInfo> {
   const url = `https://www.youtube.com/watch?v=${videoId}`;
-  const ytdlClient = new Ytdl();
+  const ytdlClient = new Ytdl({
+    clients: [Client.VisionOS, Client.WebEmbedded, Client.Tv, ...DEFAULT_CLIENTS],
+  });
   const info = await ytdlClient.getInfo(url);
 
   const details = info.videoDetails;
@@ -193,6 +199,148 @@ async function extractViaYtdl(videoId: string): Promise<YouTubeVideoInfo> {
   };
 }
 
+async function getDynamicInvidiousInstances(): Promise<string[]> {
+  const candidates = [...STATIC_INVIDIOUS_INSTANCES];
+  try {
+    const res = await fetch(
+      'https://api.invidious.io/instances.json?sort_by=health',
+      { signal: AbortSignal.timeout(3000) }
+    );
+    if (res.ok) {
+      const list = await res.json();
+      if (Array.isArray(list)) {
+        for (const entry of list) {
+          if (Array.isArray(entry) && entry[1]?.type === 'https' && entry[1]?.api === true) {
+            const url = `https://${entry[0]}`;
+            if (!candidates.includes(url)) {
+              candidates.push(url);
+            }
+          }
+          if (candidates.length >= 8) break;
+        }
+      }
+    }
+  } catch {
+    // Ignore directory fetch error, use static list
+  }
+  return candidates;
+}
+
+async function extractViaInvidiousFallback(
+  videoId: string
+): Promise<YouTubeVideoInfo> {
+  const instances = await getDynamicInvidiousInstances();
+  let lastError: Error | null = null;
+
+  for (const instance of instances) {
+    try {
+      const res = await fetch(`${instance}/api/v1/videos/${videoId}`, {
+        signal: AbortSignal.timeout(5000),
+        headers: { Accept: 'application/json' },
+      });
+
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data.error || (!data.formatStreams && !data.adaptiveFormats)) continue;
+
+      const rawVideos: YouTubeFormatOption[] = [];
+      const rawAudios: YouTubeFormatOption[] = [];
+
+      // 1. Progressive formatStreams (Video + Audio merged)
+      for (const s of data.formatStreams || []) {
+        if (!s.url) continue;
+        const sizeNum = s.clen ? Number(s.clen) : undefined;
+        const container = (s.container || 'mp4').toLowerCase();
+        rawVideos.push({
+          id: `inv_p_${s.itag || rawVideos.length}`,
+          itag: s.itag ? Number(s.itag) : undefined,
+          type: 'video',
+          qualityLabel: s.qualityLabel || s.quality || '360p',
+          container: container.includes('webm') ? 'webm' : 'mp4',
+          hasAudio: true,
+          hasVideo: true,
+          contentLength: sizeNum,
+          sizeFormatted: sizeNum ? formatBytes(sizeNum) : 'Estimasi dinamis',
+          directUrl: s.url,
+          source: 'invidious',
+        });
+      }
+
+      // 2. Adaptive formats (High-res Video-Only + Audio-Only)
+      for (const s of data.adaptiveFormats || []) {
+        if (!s.url) continue;
+        const mimeType = String(s.type || '').toLowerCase();
+        const sizeNum = s.clen ? Number(s.clen) : undefined;
+        const container = (
+          s.container ||
+          (mimeType.includes('webm') ? 'webm' : mimeType.includes('audio') ? 'm4a' : 'mp4')
+        ).toLowerCase();
+
+        if (mimeType.startsWith('video/')) {
+          rawVideos.push({
+            id: `inv_a_${s.itag || rawVideos.length}`,
+            itag: s.itag ? Number(s.itag) : undefined,
+            type: 'video',
+            qualityLabel: s.qualityLabel || s.resolution || '720p',
+            container: container.includes('webm') ? 'webm' : 'mp4',
+            hasAudio: false,
+            hasVideo: true,
+            contentLength: sizeNum,
+            sizeFormatted: sizeNum ? formatBytes(sizeNum) : 'Estimasi dinamis',
+            directUrl: s.url,
+            source: 'invidious',
+          });
+        } else if (mimeType.startsWith('audio/')) {
+          const bitrate = s.bitrate ? Math.round(Number(s.bitrate) / 1000) : 128;
+          rawAudios.push({
+            id: `inv_aud_${s.itag || rawAudios.length}`,
+            itag: s.itag ? Number(s.itag) : undefined,
+            type: 'audio',
+            qualityLabel: `${bitrate} kbps`,
+            container: container.includes('webm') ? 'webm' : 'm4a',
+            hasAudio: true,
+            hasVideo: false,
+            bitrate,
+            contentLength: sizeNum,
+            sizeFormatted: sizeNum ? formatBytes(sizeNum) : 'Estimasi dinamis',
+            directUrl: s.url,
+            source: 'invidious',
+          });
+        }
+      }
+
+      const videoFormats = deduplicateVideoFormats(rawVideos);
+      const audioFormats = deduplicateAudioFormats(rawAudios);
+
+      if (videoFormats.length === 0 && audioFormats.length === 0) continue;
+
+      const durationSeconds = Number(data.lengthSeconds || 0);
+      const thumbnails = data.videoThumbnails || [];
+      const bestThumb =
+        thumbnails.find((t: any) => t.quality === 'maxresdefault')?.url ||
+        thumbnails.find((t: any) => t.quality === 'high')?.url ||
+        thumbnails[0]?.url ||
+        `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+      return {
+        videoId,
+        title: data.title || 'Video YouTube',
+        author: data.author || 'YouTube Channel',
+        durationSeconds,
+        durationFormatted: formatDuration(durationSeconds),
+        thumbnailUrl: bestThumb,
+        videoFormats,
+        audioFormats,
+        engineUsed: 'invidious-fallback',
+      };
+    } catch (err: any) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error('Instance Invidious fallback tidak merespons.');
+}
+
 async function extractViaPipedFallback(
   videoId: string
 ): Promise<YouTubeVideoInfo> {
@@ -201,7 +349,7 @@ async function extractViaPipedFallback(
   for (const instance of PIPED_INSTANCES) {
     try {
       const res = await fetch(`${instance}/streams/${videoId}`, {
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4000),
         headers: {
           Accept: 'application/json',
         },
@@ -290,21 +438,25 @@ export async function getYouTubeVideoInfo(
   try {
     return await extractViaYtdl(videoId);
   } catch (ytdlErr) {
-    console.warn('Primary ytdl extraction failed, trying Piped fallback:', ytdlErr);
+    console.warn('Primary ytdl extraction failed, trying Invidious fallback:', ytdlErr);
     try {
-      return await extractViaPipedFallback(videoId);
-    } catch (fallbackErr) {
-      console.error('All YouTube extraction engines failed:', fallbackErr);
-      // Try oEmbed at least to give clear context if video exists
-      const oembed = await fetchOEmbedMetadata(videoId);
-      if (oembed) {
+      return await extractViaInvidiousFallback(videoId);
+    } catch (invErr) {
+      console.warn('Invidious fallback failed, trying Piped fallback:', invErr);
+      try {
+        return await extractViaPipedFallback(videoId);
+      } catch (fallbackErr) {
+        console.error('All YouTube extraction engines failed:', fallbackErr);
+        const oembed = await fetchOEmbedMetadata(videoId);
+        if (oembed) {
+          throw new Error(
+            `Video "${oembed.title}" ditemukan, namun semua server ekstraksi sedang dibatasi oleh YouTube saat ini. Coba lagi beberapa saat.`
+          );
+        }
         throw new Error(
-          `Video "${oembed.title}" ditemukan, namun YouTube membatasi ekstraksi stream dari server cloud saat ini. Coba lagi beberapa saat.`
+          'Gagal mengambil informasi video YouTube. Pastikan link valid, video tidak bersifat privat, dan tidak dibatasi usia.'
         );
       }
-      throw new Error(
-        'Gagal mengambil informasi video YouTube. Pastikan link valid, video tidak bersifat privat, dan tidak dibatasi usia.'
-      );
     }
   }
 }
