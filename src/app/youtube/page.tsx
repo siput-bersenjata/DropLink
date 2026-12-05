@@ -22,6 +22,7 @@ import {
 import Navbar from '@/components/layout/Navbar';
 import Footer from '@/components/layout/Footer';
 import BotBlockedModal from '@/components/security/BotBlockedModal';
+import { extractAudioFromVideoProxy } from '@/lib/youtube/audio-extractor';
 import type { YouTubeVideoInfo, YouTubeFormatOption } from '@/lib/youtube/extractor';
 
 interface LabHistoryEntry {
@@ -51,6 +52,8 @@ export default function YouTubeLabPage() {
 
   // Local Lab history
   const [labHistory, setLabHistory] = useState<LabHistoryEntry[]>([]);
+  const [extractingAudio, setExtractingAudio] = useState(false);
+  const [extractAudioStatus, setExtractAudioStatus] = useState('');
 
   useEffect(() => {
     setPageLoadTime(Date.now());
@@ -167,6 +170,26 @@ export default function YouTubeLabPage() {
       ext: fmt.container || (fmt.type === 'audio' ? 'm4a' : 'mp4'),
     });
     return `/api/yt/download?${params.toString()}`;
+  };
+
+  const fallbackAudioSource = videoInfo?.videoFormats?.find((f) => f.hasAudio);
+
+  const handleBrowserAudioExtract = async () => {
+    if (!videoInfo || !fallbackAudioSource || extractingAudio) return;
+    try {
+      setExtractingAudio(true);
+      setErrorMsg(null);
+      await extractAudioFromVideoProxy(
+        buildDownloadHref(fallbackAudioSource),
+        videoInfo.title,
+        (status) => setExtractAudioStatus(status)
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Gagal mengekstrak audio dari stream.');
+    } finally {
+      setExtractingAudio(false);
+      setExtractAudioStatus('');
+    }
   };
 
   return (
@@ -353,7 +376,15 @@ export default function YouTubeLabPage() {
                 }`}
               >
                 <Music className="w-4 h-4" />
-                <span>Suara Saja / Audio ({videoInfo.audioFormats.length})</span>
+                <span>
+                  Suara Saja / Audio (
+                  {videoInfo.audioFormats.length > 0
+                    ? videoInfo.audioFormats.length
+                    : fallbackAudioSource
+                    ? 1
+                    : 0}
+                  )
+                </span>
               </button>
             </div>
 
@@ -415,9 +446,54 @@ export default function YouTubeLabPage() {
               {activeTab === 'audio' && (
                 <>
                   {videoInfo.audioFormats.length === 0 ? (
-                    <p className="text-xs text-slate-500 text-center py-6">
-                      Tidak ada format audio terpisah yang tersedia.
-                    </p>
+                    fallbackAudioSource ? (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 shadow-sm">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-black tracking-wide flex-shrink-0">
+                            WAV PCM
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold uppercase text-slate-800">
+                                Ekstrak Suara Saja
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                <Music className="w-3 h-3" />
+                                Diproses di Browser
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-0.5">
+                              {extractingAudio
+                                ? extractAudioStatus || 'Memproses audio...'
+                                : 'Otomatis memisahkan audio murni (.wav) dari stream video.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleBrowserAudioExtract}
+                          disabled={extractingAudio}
+                          className="flex-shrink-0 inline-flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
+                        >
+                          {extractingAudio ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Mengekstrak...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Unduh Audio (.wav)</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 text-center py-6">
+                        Tidak ada format audio terpisah yang tersedia.
+                      </p>
+                    )
                   ) : (
                     videoInfo.audioFormats.map((fmt) => (
                       <div
