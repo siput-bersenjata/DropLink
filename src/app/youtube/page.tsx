@@ -1,0 +1,520 @@
+'use client';
+
+import React, { useState, useEffect } from 'react';
+import {
+  Youtube,
+  ClipboardPaste,
+  Search,
+  Loader2,
+  Download,
+  Video,
+  Music,
+  Volume2,
+  VolumeX,
+  Clock,
+  User,
+  AlertCircle,
+  X,
+  FlaskConical,
+  History,
+  Trash2,
+} from 'lucide-react';
+import Navbar from '@/components/layout/Navbar';
+import Footer from '@/components/layout/Footer';
+import BotBlockedModal from '@/components/security/BotBlockedModal';
+import type { YouTubeVideoInfo, YouTubeFormatOption } from '@/lib/youtube/extractor';
+
+interface LabHistoryEntry {
+  videoId: string;
+  url: string;
+  title: string;
+  author: string;
+  thumbnailUrl: string;
+  checkedAt: string;
+}
+
+const LAB_HISTORY_KEY = 'droplink_yt_lab_history_v1';
+
+export default function YouTubeLabPage() {
+  const [urlInput, setUrlInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [videoInfo, setVideoInfo] = useState<YouTubeVideoInfo | null>(null);
+  const [activeTab, setActiveTab] = useState<'video' | 'audio'>('video');
+
+  // Security states
+  const [honeypot, setHoneypot] = useState('');
+  const [pageLoadTime, setPageLoadTime] = useState<number>(Date.now());
+  const [botBlockedOpen, setBotBlockedOpen] = useState(false);
+  const [botBlockedMsg, setBotBlockedMsg] = useState('');
+  const [isRateLimit, setIsRateLimit] = useState(false);
+
+  // Local Lab history
+  const [labHistory, setLabHistory] = useState<LabHistoryEntry[]>([]);
+
+  useEffect(() => {
+    setPageLoadTime(Date.now());
+    try {
+      const raw = localStorage.getItem(LAB_HISTORY_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) setLabHistory(parsed);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const saveToLabHistory = (info: YouTubeVideoInfo, originalUrl: string) => {
+    try {
+      const entry: LabHistoryEntry = {
+        videoId: info.videoId,
+        url: originalUrl || `https://www.youtube.com/watch?v=${info.videoId}`,
+        title: info.title,
+        author: info.author,
+        thumbnailUrl: info.thumbnailUrl,
+        checkedAt: new Date().toISOString(),
+      };
+      const updated = [
+        entry,
+        ...labHistory.filter((item) => item.videoId !== info.videoId),
+      ].slice(0, 10);
+      setLabHistory(updated);
+      localStorage.setItem(LAB_HISTORY_KEY, JSON.stringify(updated));
+    } catch {
+      // Safe to ignore
+    }
+  };
+
+  const clearLabHistory = () => {
+    setLabHistory([]);
+    try {
+      localStorage.removeItem(LAB_HISTORY_KEY);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setUrlInput(text.trim());
+        setErrorMsg(null);
+      }
+    } catch {
+      setErrorMsg('Izin clipboard tidak tersedia. Silakan tempel link secara manual (Ctrl+V).');
+    }
+  };
+
+  const handleAnalyzeUrl = async (targetUrl?: string) => {
+    const urlToCheck = (targetUrl ?? urlInput).trim();
+    if (!urlToCheck) {
+      setErrorMsg('Tempelkan tautan YouTube terlebih dahulu.');
+      return;
+    }
+
+    setLoading(true);
+    setErrorMsg(null);
+    setVideoInfo(null);
+
+    try {
+      const res = await fetch('/api/yt/info', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: urlToCheck,
+          honeypot,
+          timeTakenMs: Date.now() - pageLoadTime,
+        }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok || data.isBotBlocked) {
+        if (data.isBotBlocked || res.status === 403 || res.status === 429) {
+          setIsRateLimit(Boolean(data.isRateLimit || res.status === 429));
+          setBotBlockedMsg(
+            data.message || 'Aktivitas mencurigakan terdeteksi oleh sistem keamanan.'
+          );
+          setBotBlockedOpen(true);
+          return;
+        }
+        throw new Error(data.error || 'Gagal mengambil informasi video YouTube.');
+      }
+
+      setVideoInfo(data);
+      saveToLabHistory(data, urlToCheck);
+
+      // Default to video tab if video formats exist, otherwise audio
+      if (data.videoFormats?.length > 0) {
+        setActiveTab('video');
+      } else if (data.audioFormats?.length > 0) {
+        setActiveTab('audio');
+      }
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Terjadi kesalahan saat memproses link YouTube.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const buildDownloadHref = (fmt: YouTubeFormatOption) => {
+    if (!videoInfo) return '#';
+    const params = new URLSearchParams({
+      streamUrl: fmt.directUrl,
+      title: videoInfo.title,
+      ext: fmt.container || (fmt.type === 'audio' ? 'm4a' : 'mp4'),
+    });
+    return `/api/yt/download?${params.toString()}`;
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#f8fafc]">
+      <Navbar />
+
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 py-8 sm:py-12">
+        {/* Hero Header */}
+        <section className="text-center mb-8 sm:mb-10">
+          <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-rose-50 border border-rose-200/80 text-rose-700 text-xs font-extrabold mb-4 shadow-sm">
+            <FlaskConical className="w-3.5 h-3.5" />
+            <span>LAB PRIBADI • FULL VERCEL SERVERLESS</span>
+          </div>
+
+          <h1 className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight leading-tight">
+            YouTube Video &amp; Audio{' '}
+            <span className="text-transparent bg-clip-text bg-gradient-to-r from-rose-600 to-blue-600">
+              Extractor
+            </span>
+          </h1>
+          <p className="mt-2.5 text-sm sm:text-base text-slate-600 max-w-xl mx-auto leading-relaxed">
+            Tempel tautan YouTube untuk mengekstrak video dalam berbagai resolusi atau suaranya saja secara instan dan langsung terunduh ke perangkat Anda.
+          </p>
+        </section>
+
+        {/* Input Card with 3D Shadow */}
+        <section className="w-full max-w-2xl mx-auto bg-white rounded-3xl border-2 border-slate-200/90 shadow-[0_20px_50px_rgba(37,99,235,0.1),0_8px_20px_rgba(0,0,0,0.04)] p-5 sm:p-7 mb-8">
+          {/* Hidden Honeypot */}
+          <input
+            type="text"
+            name="_hp_yt_check"
+            value={honeypot}
+            onChange={(e) => setHoneypot(e.target.value)}
+            tabIndex={-1}
+            autoComplete="off"
+            className="hidden"
+            aria-hidden="true"
+          />
+
+          <label className="block text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-2.5">
+            Tautan Video / Shorts YouTube:
+          </label>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative flex-1">
+              <div className="absolute left-3.5 top-1/2 -translate-y-1/2 text-rose-500">
+                <Youtube className="w-5 h-5" />
+              </div>
+              <input
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !loading) {
+                    handleAnalyzeUrl();
+                  }
+                }}
+                placeholder="https://www.youtube.com/watch?v=... atau https://youtu.be/..."
+                className="w-full pl-11 pr-10 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs sm:text-sm text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400 transition-all"
+                disabled={loading}
+              />
+              {urlInput && !loading && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrlInput('');
+                    setErrorMsg(null);
+                  }}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition-colors"
+                  title="Bersihkan input"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePasteClipboard}
+                disabled={loading}
+                className="px-4 py-3.5 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-1.5 transition-all active:scale-95 shadow-sm"
+                title="Tempel link dari clipboard"
+              >
+                <ClipboardPaste className="w-4 h-4 text-blue-600" />
+                <span>Tempel</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleAnalyzeUrl()}
+                disabled={loading || !urlInput.trim()}
+                className={`flex-1 sm:flex-initial px-6 py-3.5 rounded-2xl font-black text-xs sm:text-sm inline-flex items-center justify-center gap-2 transition-all duration-150 ${
+                  loading || !urlInput.trim()
+                    ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white shadow-[0_4px_0_0_#1e40af,0_8px_18px_rgba(37,99,235,0.3)] hover:translate-y-0.5 active:translate-y-1 active:shadow-none'
+                }`}
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Memproses...</span>
+                  </>
+                ) : (
+                  <>
+                    <Search className="w-4 h-4" />
+                    <span>Proses Link</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div className="mt-4 flex items-start gap-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-2xl p-3.5 shadow-sm animate-in fade-in">
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <span className="font-medium leading-relaxed">{errorMsg}</span>
+            </div>
+          )}
+        </section>
+
+        {/* Extracted Video Result Card */}
+        {videoInfo && (
+          <section className="w-full max-w-2xl mx-auto bg-white rounded-3xl border border-slate-200/90 shadow-[0_20px_50px_rgba(37,99,235,0.12),0_8px_20px_rgba(0,0,0,0.04)] overflow-hidden mb-8 animate-in fade-in zoom-in-95 duration-200">
+            {/* Video Preview Header */}
+            <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row gap-4 sm:gap-5 items-start bg-gradient-to-br from-slate-50/80 to-white">
+              <div className="relative w-full sm:w-48 aspect-video rounded-2xl overflow-hidden bg-slate-900 shadow-md flex-shrink-0">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={videoInfo.thumbnailUrl}
+                  alt={videoInfo.title}
+                  className="w-full h-full object-cover"
+                />
+                {videoInfo.durationFormatted !== '0:00' && (
+                  <span className="absolute bottom-2 right-2 bg-black/80 text-white text-[11px] font-bold px-2 py-0.5 rounded-lg flex items-center gap-1">
+                    <Clock className="w-3 h-3" />
+                    {videoInfo.durationFormatted}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex-1 min-w-0">
+                <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 mb-2">
+                  {videoInfo.engineUsed === 'ytdl'
+                    ? 'Direct YouTube Stream'
+                    : 'Cloud Fallback Engine'}
+                </span>
+                <h2 className="text-base sm:text-lg font-black text-slate-900 leading-snug line-clamp-2 mb-2">
+                  {videoInfo.title}
+                </h2>
+                <div className="flex items-center gap-2 text-xs text-slate-600 font-semibold">
+                  <User className="w-3.5 h-3.5 text-slate-400" />
+                  <span className="truncate">{videoInfo.author}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Format Tabs: Video vs Audio Only */}
+            <div className="px-5 sm:px-6 pt-4 border-b border-slate-100 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('video')}
+                className={`flex-1 sm:flex-initial px-5 py-2.5 rounded-t-2xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 border-b-2 transition-all ${
+                  activeTab === 'video'
+                    ? 'border-blue-600 text-blue-700 bg-blue-50/50'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Video className="w-4 h-4" />
+                <span>Video ({videoInfo.videoFormats.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('audio')}
+                className={`flex-1 sm:flex-initial px-5 py-2.5 rounded-t-2xl text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 border-b-2 transition-all ${
+                  activeTab === 'audio'
+                    ? 'border-emerald-600 text-emerald-700 bg-emerald-50/50'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Music className="w-4 h-4" />
+                <span>Suara Saja / Audio ({videoInfo.audioFormats.length})</span>
+              </button>
+            </div>
+
+            {/* Format Options List */}
+            <div className="p-5 sm:p-6 space-y-2.5 max-h-[420px] overflow-y-auto">
+              {activeTab === 'video' && (
+                <>
+                  {videoInfo.videoFormats.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      Tidak ada format video yang tersedia untuk video ini.
+                    </p>
+                  ) : (
+                    videoInfo.videoFormats.map((fmt) => (
+                      <div
+                        key={fmt.id}
+                        className="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/70 hover:bg-white hover:border-blue-200 hover:shadow-md transition-all"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-black tracking-wide flex-shrink-0">
+                            {fmt.qualityLabel}
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold uppercase text-slate-700">
+                                {fmt.container}
+                              </span>
+                              {fmt.hasAudio ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                  <Volume2 className="w-3 h-3" />
+                                  Dengan Suara
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                                  <VolumeX className="w-3 h-3" />
+                                  Video Only (Tanpa Suara)
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500 font-mono mt-0.5">
+                              Ukuran: {fmt.sizeFormatted}
+                            </p>
+                          </div>
+                        </div>
+
+                        <a
+                          href={buildDownloadHref(fmt)}
+                          className="flex-shrink-0 inline-flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#1d4ed8] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Unduh</span>
+                        </a>
+                      </div>
+                    ))
+                  )}
+                </>
+              )}
+
+              {activeTab === 'audio' && (
+                <>
+                  {videoInfo.audioFormats.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      Tidak ada format audio terpisah yang tersedia.
+                    </p>
+                  ) : (
+                    videoInfo.audioFormats.map((fmt) => (
+                      <div
+                        key={fmt.id}
+                        className="flex items-center justify-between gap-3 p-3.5 rounded-2xl border border-slate-200/80 bg-slate-50/70 hover:bg-white hover:border-emerald-200 hover:shadow-md transition-all"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-black tracking-wide flex-shrink-0">
+                            {fmt.qualityLabel}
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-bold uppercase text-slate-700">
+                                {fmt.container}
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <Music className="w-3 h-3" />
+                                Audio Murni
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 font-mono mt-0.5">
+                              Ukuran: {fmt.sizeFormatted}
+                            </p>
+                          </div>
+                        </div>
+
+                        <a
+                          href={buildDownloadHref(fmt)}
+                          className="flex-shrink-0 inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-[0_3px_0_0_#047857] hover:translate-y-0.5 active:translate-y-1 active:shadow-none transition-all"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Unduh Audio</span>
+                        </a>
+                      </div>
+                    ))
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* Recent Lab History */}
+        {labHistory.length > 0 && (
+          <section className="w-full max-w-2xl mx-auto bg-white rounded-3xl border border-slate-200/80 shadow-sm p-5 sm:p-6">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-extrabold text-slate-800">
+                <History className="w-4 h-4 text-blue-600" />
+                <span>Riwayat Pencarian Lab ({labHistory.length})</span>
+              </div>
+              <button
+                type="button"
+                onClick={clearLabHistory}
+                className="text-xs font-semibold text-slate-400 hover:text-red-600 inline-flex items-center gap-1 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Bersihkan</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {labHistory.map((item) => (
+                <button
+                  key={item.videoId}
+                  type="button"
+                  onClick={() => {
+                    setUrlInput(item.url);
+                    handleAnalyzeUrl(item.url);
+                  }}
+                  className="text-left flex items-center gap-3 p-2.5 rounded-2xl border border-slate-200/70 bg-slate-50/70 hover:bg-blue-50/50 hover:border-blue-200 transition-all group"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={item.thumbnailUrl}
+                    alt={item.title}
+                    className="w-16 aspect-video object-cover rounded-xl flex-shrink-0 shadow-sm"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold text-slate-800 group-hover:text-blue-700 truncate">
+                      {item.title}
+                    </p>
+                    <p className="text-[11px] text-slate-500 truncate">
+                      {item.author}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+
+      <BotBlockedModal
+        isOpen={botBlockedOpen}
+        onClose={() => setBotBlockedOpen(false)}
+        message={botBlockedMsg}
+        isRateLimit={isRateLimit}
+      />
+
+      <Footer />
+    </div>
+  );
+}

@@ -36,6 +36,11 @@ async function persistMetadata(id: string, file: FileRecord): Promise<void> {
       await put(`metadata/${id}.json`, JSON.stringify(file), {
         access: 'public',
         addRandomSuffix: false,
+        // Allow re-persisting updates (e.g. status pending -> active, r2Key,
+        // blobUrl, status deleted) on top of the initial write. Without this,
+        // @vercel/blob rejects the second `put` to the same pathname and the
+        // persisted metadata stays stale across cold serverless instances.
+        allowOverwrite: true,
       });
     } catch (err) {
       console.error('Failed to persist metadata to blob:', err);

@@ -22,6 +22,11 @@ import {
   getFileExtension,
 } from '@/lib/validation/file-validator';
 import { saveToHistory } from '@/lib/storage/history-store';
+import {
+  extractClipboardFiles,
+  normalizePastedFile,
+  mergeIntoSelection,
+} from '@/lib/paste/clipboard';
 import RetentionSelector from './RetentionSelector';
 import SuccessCard, { SuccessUploadedFile } from './SuccessCard';
 import BotBlockedModal from '@/components/security/BotBlockedModal';
@@ -56,61 +61,59 @@ export default function Dropzone() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Refs mirror state so global event listeners (e.g. paste) always read the
+  // latest values without re-binding.
+  const selectedFilesRef = useRef<File[]>([]);
+  const uploadingRef = useRef(false);
+  const successRef = useRef(false);
+
   useEffect(() => {
     setPageLoadTime(Date.now());
   }, []);
 
+  useEffect(() => {
+    selectedFilesRef.current = selectedFiles;
+  }, [selectedFiles]);
+
+  useEffect(() => {
+    uploadingRef.current = isUploading;
+  }, [isUploading]);
+
+  useEffect(() => {
+    successRef.current = successData !== null;
+  }, [successData]);
+
   const addFilesToSelection = useCallback((newFiles: FileList | File[]) => {
-    setErrorMsg(null);
     const incoming = Array.from(newFiles);
+    const { combined, error } = mergeIntoSelection(selectedFilesRef.current, incoming);
 
-    setSelectedFiles((prev) => {
-      // Merge unique by name + size
-      const existingNames = new Set(prev.map((f) => `${f.name}-${f.size}`));
-      const filteredIncoming = incoming.filter(
-        (f) => !existingNames.has(`${f.name}-${f.size}`)
-      );
-      const combined = [...prev, ...filteredIncoming];
+    if (error) {
+      setErrorMsg(error);
+      return;
+    }
 
-      // Validate batch
+    setErrorMsg(null);
+    setSelectedFiles(combined);
+    selectedFilesRef.current = combined;
+  }, []);
+
+  const handleRemoveFile = (index: number) => {
+    const updated = selectedFilesRef.current.filter((_, i) => i !== index);
+    selectedFilesRef.current = updated;
+    setSelectedFiles(updated);
+
+    if (updated.length > 0) {
       const validation = validateBatch(
-        combined.map((f) => ({
+        updated.map((f) => ({
           filename: f.name,
           size: f.size,
           mimeType: f.type,
         }))
       );
-
-      if (!validation.valid) {
-        setErrorMsg(validation.error || 'Beberapa file tidak valid.');
-        return prev;
-      }
-
-      return combined;
-    });
-  }, []);
-
-  const handleRemoveFile = (index: number) => {
-    setSelectedFiles((prev) => {
-      const updated = prev.filter((_, i) => i !== index);
-      if (updated.length > 0) {
-        const validation = validateBatch(
-          updated.map((f) => ({
-            filename: f.name,
-            size: f.size,
-            mimeType: f.type,
-          }))
-        );
-        if (!validation.valid) {
-          setErrorMsg(validation.error || null);
-        } else {
-          setErrorMsg(null);
-        }
-      } else {
-        setErrorMsg(null);
-      }
-      return updated;
-    });
+      setErrorMsg(validation.valid ? null : validation.error || null);
+    } else {
+      setErrorMsg(null);
+    }
   };
 
   const onDragOver = useCallback((e: React.DragEvent) => {
@@ -153,15 +156,23 @@ export default function Dropzone() {
   };
 
   const handleStartUpload = async () => {
-    if (selectedFiles.length === 0) {
+    const filesToUpload = selectedFilesRef.current;
+
+    if (filesToUpload.length === 0) {
       setErrorMsg('Pilih minimal satu file sebelum membuat link.');
       return;
     }
+
+    // Prevent overlapping uploads (e.g. rapid repeated paste events).
+    if (uploadingRef.current) return;
+    uploadingRef.current = true;
 
     setIsUploading(true);
     setUploadProgress(0);
     setUploadStatusText('Memeriksa keamanan & menyiapkan link...');
     setErrorMsg(null);
+
+    const totalSize = filesToUpload.reduce((acc, f) => acc + f.size, 0);
 
     try {
       const screenResolution =
@@ -179,7 +190,7 @@ export default function Dropzone() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          files: selectedFiles.map((f) => ({
+          files: filesToUpload.map((f) => ({
             filename: f.name,
             size: f.size,
             mimeType: f.type || 'application/octet-stream',
@@ -223,10 +234,10 @@ export default function Dropzone() {
 
       // 2. Upload files
       if (useVercelBlob) {
-        for (let i = 0; i < selectedFiles.length; i++) {
-          const currentFile = selectedFiles[i];
+        for (let i = 0; i < filesToUpload.length; i++) {
+          const currentFile = filesToUpload[i];
           setUploadStatusText(
-            `Mengunggah file ${i + 1} dari ${selectedFiles.length} (${currentFile.name})...`
+            `Mengunggah file ${i + 1} dari ${filesToUpload.length} (${currentFile.name})...`
           );
 
           const blob = await vercelBlobUpload(
@@ -236,7 +247,7 @@ export default function Dropzone() {
               access: 'public',
               handleUploadUrl: '/api/upload/blob',
               onUploadProgress: (progress) => {
-                const singleWeight = 100 / selectedFiles.length;
+                const singleWeight = 100 / filesToUpload.length;
                 const totalProgress = Math.round(
                   i * singleWeight + (progress.percentage / 100) * singleWeight
                 );
@@ -253,7 +264,7 @@ export default function Dropzone() {
       } else {
         // Fallback R2 PUT for single file
         setUploadStatusText('Mengunggah file ke cloud storage...');
-        const singleFile = selectedFiles[0];
+        const singleFile = filesToUpload[0];
         await new Promise<void>((resolve, reject) => {
           const xhr = new XMLHttpRequest();
           xhr.upload.onprogress = (event) => {
@@ -290,7 +301,7 @@ export default function Dropzone() {
       }
 
       // 4. Save to anonymous upload history in localStorage
-      const historyFiles = selectedFiles.map((f) => {
+      const historyFiles = filesToUpload.map((f) => {
         let cat: FileCategory = 'document';
         if (f.type.startsWith('image/')) cat = 'image';
         else if (f.type.startsWith('video/')) cat = 'video';
@@ -309,8 +320,8 @@ export default function Dropzone() {
         deleteToken,
         createdAt: new Date().toISOString(),
         expiresAt: new Date(expiresAt).toISOString(),
-        totalSize: totalSelectedSize,
-        fileCount: selectedFiles.length,
+        totalSize,
+        fileCount: filesToUpload.length,
         files: historyFiles,
       });
 
@@ -324,7 +335,7 @@ export default function Dropzone() {
         publicUrl,
         deleteToken,
         expiresAt,
-        totalSize: totalSelectedSize,
+        totalSize,
         files: historyFiles.map((h) => ({
           filename: h.filename,
           fileSize: h.fileSize,
@@ -336,11 +347,52 @@ export default function Dropzone() {
       setErrorMsg(err.message || 'Terjadi kesalahan saat mengunggah file.');
     } finally {
       setIsUploading(false);
+      uploadingRef.current = false;
     }
   };
 
+  // ---- Ctrl+V / copy-paste support (homepage-wide) ----
+  // When any image or file data is pasted (Ctrl+V), grab it straight from the
+  // clipboard and add it to the staging list. No link is created yet: the user
+  // can keep pasting files from other folders/sources, then press the button.
+  // Plain-text pastes are ignored so normal pasting keeps working.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      // Already busy uploading or showing a finished link: ignore.
+      if (uploadingRef.current || successRef.current) return;
+
+      const pastedFiles = extractClipboardFiles(event.clipboardData);
+      if (pastedFiles.length === 0) return; // no file on clipboard -> let it be
+
+      // We're handling file data; stop the browser from pasting it elsewhere.
+      event.preventDefault();
+
+      const timestamp = Date.now();
+      const normalized = pastedFiles.map((file, index) =>
+        normalizePastedFile(file, index, timestamp)
+      );
+
+      const prev = selectedFilesRef.current;
+      const { combined, error } = mergeIntoSelection(prev, normalized);
+
+      if (error) {
+        setErrorMsg(error);
+        return;
+      }
+
+      setErrorMsg(null);
+      setSelectedFiles(combined);
+      selectedFilesRef.current = combined;
+    };
+
+    document.addEventListener('paste', onPaste);
+    return () => document.removeEventListener('paste', onPaste);
+    // Re-bind each render so the handler always sees fresh state/callbacks.
+  });
+
   const handleReset = () => {
     setSelectedFiles([]);
+    selectedFilesRef.current = [];
     setErrorMsg(null);
     setSuccessData(null);
     setUploadProgress(0);
@@ -407,9 +459,22 @@ export default function Dropzone() {
           <h3 className="text-lg sm:text-xl font-black text-slate-900 tracking-tight mb-1">
             {selectedFiles.length > 0 ? 'Tambah File Lainnya' : 'Seret & Lepas File di Sini'}
           </h3>
-          <p className="text-xs sm:text-sm text-slate-500 max-w-sm mb-3">
-            Bisa pilih <span className="text-blue-600 font-bold">banyak file sekaligus</span> (Foto + Dokumen) dalam 1 link berbagi.
+          <p className="mx-auto mb-3 max-w-sm text-center text-xs leading-relaxed text-slate-500 sm:text-sm">
+            Bisa pilih <span className="font-bold text-blue-600">banyak file sekaligus</span> (Foto + Dokumen) dalam 1 link berbagi.
           </p>
+
+          {/* Paste hint — centered, non-wrapping key badge for clarity */}
+          <div className="mx-auto mb-1 w-full max-w-md space-y-1.5 text-center">
+            <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1.5 text-xs text-slate-600">
+              <kbd className="inline-flex flex-shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md border border-slate-200 bg-slate-100 px-2 py-1 font-mono text-[10px] font-bold text-slate-700 shadow-sm">
+                Ctrl + V
+              </kbd>
+              <span>Tempel gambar atau berkas dari clipboard</span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500 sm:text-xs">
+              Bisa diulang untuk file dari folder lain. Semua ditampung dulu, baru dibuatkan link.
+            </p>
+          </div>
 
           <span className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-slate-100 text-slate-700 text-xs font-bold shadow-sm group-hover:bg-blue-50 group-hover:text-blue-700 transition-colors">
             <Plus className="w-3.5 h-3.5" />
@@ -500,7 +565,7 @@ export default function Dropzone() {
         <div className="mt-6">
           <button
             type="button"
-            onClick={handleStartUpload}
+            onClick={() => handleStartUpload()}
             disabled={selectedFiles.length === 0 || isUploading}
             className={`w-full py-3.5 px-6 rounded-2xl font-black text-sm tracking-wide transition-all duration-150 flex items-center justify-center gap-2 ${
               selectedFiles.length === 0 || isUploading

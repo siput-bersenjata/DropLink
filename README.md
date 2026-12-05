@@ -7,6 +7,7 @@ DropLink adalah aplikasi web berbagi file sementara (*temporary file drop*) 100%
 ## ✨ Fitur Utama
 
 - **Akses Anonim (Zero-Login)**: Siapa pun bisa langsung *drag-and-drop* file untuk mendapatkan tautan instan.
+- **Tempel dengan Ctrl+V (*Paste-to-Drop*)**: Di beranda, tempel gambar atau berkas apa pun langsung dari *clipboard* (screenshot, gambar yang disalin, atau file yang disalin dari folder) dengan **Ctrl+V**. Berkas **ditampung dulu** di daftar file, bisa diulang berkali-kali untuk menambah file dari folder/ sumber lain, lalu user menekan tombol **Buat Link Berbagi** untuk membuat *drop link*.
 - **Batas Ukuran File yang Ketat**:
   - 📷 **Gambar**: Maksimal **20 MB** (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.svg`).
   - 🎥 **Video**: Maksimal **50 MB** (`.mp4`, `.webm`, `.mov`, `.mkv`).

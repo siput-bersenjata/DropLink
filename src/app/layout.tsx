@@ -3,7 +3,7 @@ import './globals.css';
 
 export const metadata: Metadata = {
   title: 'DropLink — Bagikan File dengan Link. Cepat. Aman. Gratis.',
-  description: 'Seret & lepas file kamu di sini. Tidak perlu daftar. Link otomatis dibuat.',
+  description: 'Seret & lepas atau tempel file dengan Ctrl+V. Tidak perlu daftar. Kumpulkan filenya, lalu buat link.',
 };
 
 export default function RootLayout({

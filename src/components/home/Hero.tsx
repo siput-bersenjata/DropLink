@@ -9,7 +9,7 @@ export default function Hero() {
         <span className="text-slate-900">Cepat. Aman. Gratis.</span>
       </h1>
       <p className="mt-4 sm:mt-5 text-base sm:text-lg text-slate-600 max-w-xl mx-auto leading-relaxed">
-        Seret & lepas file kamu di sini. Tidak perlu daftar. Link otomatis dibuat.
+        Seret & lepas atau tempel file dengan Ctrl+V. Tidak perlu daftar. Kumpulkan filenya, lalu buat link.
       </p>
     </section>
   );

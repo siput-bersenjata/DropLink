@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { Send, History, Sparkles } from 'lucide-react';
+import { Send, History, Youtube } from 'lucide-react';
 import { getUploadHistory } from '@/lib/storage/history-store';
 import HistoryModal from '@/components/history/HistoryModal';
 
@@ -53,17 +53,33 @@ export default function Navbar() {
               Beranda
             </Link>
             <span className="text-slate-300">•</span>
-            <Link href="#cara-kerja" className="hover:text-blue-600 transition-colors">
+            <Link href="/#cara-kerja" className="hover:text-blue-600 transition-colors">
               Cara Kerja
             </Link>
             <span className="text-slate-300">•</span>
-            <Link href="#faq" className="hover:text-blue-600 transition-colors">
+            <Link href="/#faq" className="hover:text-blue-600 transition-colors">
               FAQ
+            </Link>
+            <span className="text-slate-300">•</span>
+            <Link
+              href="/youtube"
+              className="inline-flex items-center gap-1.5 text-rose-600 hover:text-rose-700 font-bold transition-colors"
+            >
+              <Youtube className="w-4 h-4" />
+              <span>YouTube Lab</span>
             </Link>
           </div>
 
-          {/* Actions: Riwayat Button & Info */}
-          <div className="flex items-center gap-2.5">
+          {/* Actions: YouTube Lab (mobile shortcut) & Riwayat Button */}
+          <div className="flex items-center gap-2">
+            <Link
+              href="/youtube"
+              className="md:hidden inline-flex items-center gap-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold px-3 py-2 rounded-xl border border-rose-200/80 shadow-sm transition-all active:translate-y-0.5"
+            >
+              <Youtube className="w-4 h-4" />
+              <span>YT Lab</span>
+            </Link>
+
             <button
               type="button"
               onClick={() => setIsHistoryOpen(true)}
