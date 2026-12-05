@@ -38,9 +38,13 @@ const STATIC_INVIDIOUS_INSTANCES = [
 
 const PIPED_INSTANCES = [
   'https://api.piped.private.coffee',
+  'https://pipedapi.ducks.party',
   'https://pipedapi.kavin.rocks',
   'https://pipedapi.adminforge.de',
 ];
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 function safeFormatSize(rawLength: unknown): { sizeNum?: number; sizeFormatted: string } {
   const n = Number(rawLength);
@@ -213,7 +217,10 @@ async function fetchSingleInvidious(
 ): Promise<YouTubeVideoInfo> {
   const res = await fetch(`${instance}/api/v1/videos/${videoId}`, {
     signal: AbortSignal.timeout(7000),
-    headers: { Accept: 'application/json' },
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': BROWSER_UA,
+    },
   });
 
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -355,7 +362,10 @@ async function fetchSinglePiped(
 ): Promise<YouTubeVideoInfo> {
   const res = await fetch(`${instance}/streams/${videoId}`, {
     signal: AbortSignal.timeout(6000),
-    headers: { Accept: 'application/json' },
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': BROWSER_UA,
+    },
   });
 
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
