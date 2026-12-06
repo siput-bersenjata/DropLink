@@ -58,7 +58,56 @@ export function formatDuration(seconds: number): string {
 
 export type VideoSortOrder = 'best' | 'smallest';
 export type AudioSortOrder = 'best' | 'by_format' | 'smallest';
-export type AudioFormatFilter = 'all' | 'm4a' | 'webm';
+export type AudioFormatFilter = 'all' | 'mp3' | 'm4a' | 'webm';
+
+/**
+ * Generates virtual MP3 (320 kbps & 192 kbps) options backed by the highest-bitrate
+ * extracted audio stream so users get MP3 at the top alongside original M4A/WEBM formats.
+ */
+export function buildAudioOptionsWithMp3(
+  audioFormats: YouTubeFormatOption[],
+  durationSeconds = 0,
+  fallbackVideoFormats?: YouTubeFormatOption[]
+): YouTubeFormatOption[] {
+  const hasExistingMp3 = audioFormats.some(
+    (f) => f.container.toLowerCase() === 'mp3'
+  );
+  if (hasExistingMp3) return [...audioFormats];
+
+  const nativeAudios = audioFormats
+    .filter((f) => f.container.toLowerCase() !== 'mp3' && Boolean(f.directUrl))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+  const bestSource =
+    nativeAudios[0] ||
+    fallbackVideoFormats?.find((v) => v.hasAudio && Boolean(v.directUrl));
+
+  if (!bestSource) return [...audioFormats];
+
+  const mp3Presets = [320, 192].map((bitrate): YouTubeFormatOption => {
+    const estBytes =
+      durationSeconds > 0
+        ? Math.round(((bitrate * 1000) / 8) * durationSeconds)
+        : undefined;
+    return {
+      id: `mp3_${bitrate}_${bestSource.id}`,
+      type: 'audio',
+      qualityLabel: `${bitrate} kbps`,
+      container: 'mp3',
+      hasAudio: true,
+      hasVideo: false,
+      bitrate,
+      contentLength: estBytes,
+      sizeFormatted: estBytes ? `~${formatBytes(estBytes)}` : 'Konversi MP3',
+      codec: 'MP3 (LAME)',
+      directUrl: bestSource.directUrl,
+      source: bestSource.source,
+      deliveryMode: bestSource.deliveryMode,
+    };
+  });
+
+  return [...mp3Presets, ...audioFormats];
+}
 
 function parseResolutionNumber(label: string): number {
   const match = label.match(/(\d+)p/);
@@ -99,10 +148,16 @@ export function getFilteredAndSortedAudios(
     const brA = a.bitrate || 0;
     const brB = b.bitrate || 0;
 
+    const isMp3A = a.container.toLowerCase() === 'mp3';
+    const isMp3B = b.container.toLowerCase() === 'mp3';
+
     if (sortOrder === 'smallest') {
       if (brA !== brB) return brA - brB;
       return (a.contentLength || 0) - (b.contentLength || 0);
     }
+
+    // Keep MP3 at the very top by default and when grouping by format
+    if (isMp3A !== isMp3B) return isMp3A ? -1 : 1;
 
     if (sortOrder === 'by_format') {
       const fmtCompare = a.container.localeCompare(b.container);
@@ -111,7 +166,7 @@ export function getFilteredAndSortedAudios(
       return (b.contentLength || 0) - (a.contentLength || 0);
     }
 
-    // 'best': highest bitrate always at the very top
+    // 'best': highest bitrate at the very top (with MP3 first)
     if (brB !== brA) return brB - brA;
     if (a.container !== b.container) {
       return a.container === 'm4a' ? -1 : 1;

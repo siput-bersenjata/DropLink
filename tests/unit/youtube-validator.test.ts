@@ -9,6 +9,7 @@ import {
 } from '@/lib/youtube/extractor';
 import {
   parseInvidiousVideoData,
+  buildAudioOptionsWithMp3,
   getFilteredAndSortedVideos,
   getFilteredAndSortedAudios,
 } from '@/lib/youtube/parser';
@@ -119,20 +120,31 @@ describe('YouTube Validator & Helpers', () => {
     ]);
 
     const sampleAudios: any[] = [
-      { id: 'a1', type: 'audio', qualityLabel: '50 kbps', container: 'webm', bitrate: 50 },
-      { id: 'a2', type: 'audio', qualityLabel: '129 kbps', container: 'm4a', bitrate: 129 },
-      { id: 'a3', type: 'audio', qualityLabel: '153 kbps', container: 'webm', bitrate: 153 },
+      { id: 'a1', type: 'audio', qualityLabel: '50 kbps', container: 'webm', bitrate: 50, directUrl: 'https://rr1.googlevideo.com/a1', source: 'invidious' },
+      { id: 'a2', type: 'audio', qualityLabel: '129 kbps', container: 'm4a', bitrate: 129, directUrl: 'https://rr1.googlevideo.com/a2', source: 'invidious' },
+      { id: 'a3', type: 'audio', qualityLabel: '153 kbps', container: 'webm', bitrate: 153, directUrl: 'https://rr1.googlevideo.com/a3', source: 'invidious' },
     ];
-    expect(getFilteredAndSortedAudios(sampleAudios, 'all', 'best').map((a) => a.bitrate)).toEqual([
-      153,
-      129,
-      50,
+    const withMp3 = buildAudioOptionsWithMp3(sampleAudios, 180);
+    expect(withMp3.slice(0, 2).map((a) => `${a.container}:${a.bitrate}`)).toEqual([
+      'mp3:320',
+      'mp3:192',
+    ]);
+    expect(getFilteredAndSortedAudios(withMp3, 'all', 'best').map((a) => `${a.container}:${a.bitrate}`)).toEqual([
+      'mp3:320',
+      'mp3:192',
+      'webm:153',
+      'm4a:129',
+      'webm:50',
+    ]);
+    expect(getFilteredAndSortedAudios(withMp3, 'mp3', 'best').map((a) => `${a.container}:${a.bitrate}`)).toEqual([
+      'mp3:320',
+      'mp3:192',
     ]);
     expect(getFilteredAndSortedAudios(sampleAudios, 'm4a', 'best').map((a) => a.container)).toEqual([
       'm4a',
     ]);
     expect(
-      getFilteredAndSortedAudios(sampleAudios, 'all', 'by_format').map((a) => `${a.container}:${a.bitrate}`)
-    ).toEqual(['m4a:129', 'webm:153', 'webm:50']);
+      getFilteredAndSortedAudios(withMp3, 'all', 'by_format').map((a) => `${a.container}:${a.bitrate}`)
+    ).toEqual(['mp3:320', 'mp3:192', 'm4a:129', 'webm:153', 'webm:50']);
   });
 });

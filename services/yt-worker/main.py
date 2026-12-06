@@ -46,6 +46,14 @@ class MuxStartRequest(BaseModel):
     audio_is_mp4: bool = True
 
 
+class AudioStartRequest(BaseModel):
+    audio_url: str
+    title: str = "youtube_audio"
+    bitrate_kbps: int = 320
+    duration_seconds: int = 0
+    target_ext: str = "mp3"
+
+
 def verify_secret(secret_header: Optional[str]):
     if WORKER_SECRET and secret_header != WORKER_SECRET:
         raise HTTPException(status_code=401, detail="Unauthorized worker secret")
@@ -408,6 +416,156 @@ def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_i
         cleanup_dir(tmp_dir)
 
 
+def run_audio_job(
+    job_id: str,
+    audio_url: str,
+    title: str,
+    bitrate_kbps: int,
+    duration_seconds: int,
+):
+    tmp_dir = tempfile.mkdtemp(prefix="droplink_aud_")
+    aud_file = os.path.join(tmp_dir, "audio_src.bin")
+    out_file = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.mp3")
+    safe_bitrate = bitrate_kbps if bitrate_kbps in (128, 192, 320) else 320
+    clean_meta_title = re.sub(r"[\r\n\x00]+", " ", title or "YouTube Audio").strip()[:120]
+
+    with JOBS_LOCK:
+        MUX_JOBS[job_id]["tmp_dir"] = tmp_dir
+        MUX_JOBS[job_id]["phase"] = "Menghitung ukuran stream audio..."
+        MUX_JOBS[job_id]["progress"] = 3
+
+    try:
+        total_bytes = get_content_length(audio_url) or 0
+        dl_state = {"bytes": 0}
+        dl_lock = threading.Lock()
+
+        with JOBS_LOCK:
+            MUX_JOBS[job_id]["total_bytes"] = total_bytes
+            MUX_JOBS[job_id]["phase"] = "Mengunduh stream audio dari YouTube..."
+            MUX_JOBS[job_id]["progress"] = 5
+
+        def on_bytes(n: int):
+            with dl_lock:
+                dl_state["bytes"] += n
+                cur = dl_state["bytes"]
+            with JOBS_LOCK:
+                if job_id in MUX_JOBS:
+                    MUX_JOBS[job_id]["downloaded_bytes"] = cur
+                    if total_bytes > 0:
+                        pct = min(60, 5 + int((cur / total_bytes) * 55))
+                        MUX_JOBS[job_id]["progress"] = pct
+
+        download_to_file(audio_url, aud_file, on_bytes)
+
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["progress"] = 65
+                MUX_JOBS[job_id]["phase"] = f"Mengonversi audio ke MP3 {safe_bitrate} kbps..."
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            aud_file,
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{safe_bitrate}k",
+            "-id3v2_version",
+            "3",
+            "-metadata",
+            f"title={clean_meta_title}",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            out_file,
+        ]
+
+        total_us = duration_seconds * 1_000_000 if duration_seconds > 0 else 0
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        if proc.stdout:
+            for line in proc.stdout:
+                line = line.strip()
+                if total_us > 0 and line.startswith("out_time_us="):
+                    try:
+                        out_us = int(line.split("=", 1)[1])
+                        ratio = min(1.0, max(0.0, out_us / total_us))
+                        pct = min(98, 65 + int(ratio * 33))
+                        with JOBS_LOCK:
+                            if job_id in MUX_JOBS:
+                                MUX_JOBS[job_id]["progress"] = pct
+                    except ValueError:
+                        pass
+
+        proc.wait(timeout=240)
+        stderr_tail = proc.stderr.read()[-400:] if proc.stderr else ""
+        if proc.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
+            raise RuntimeError(f"ffmpeg mp3 encode failed: {stderr_tail or 'unknown error'}")
+
+        final_size = os.path.getsize(out_file)
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["status"] = "ready"
+                MUX_JOBS[job_id]["progress"] = 100
+                MUX_JOBS[job_id]["phase"] = "MP3 siap dikirim ke browser!"
+                MUX_JOBS[job_id]["out_file"] = out_file
+                MUX_JOBS[job_id]["out_ext"] = "mp3"
+                MUX_JOBS[job_id]["media_type"] = "audio/mpeg"
+                MUX_JOBS[job_id]["final_size"] = final_size
+    except Exception as e:
+        with JOBS_LOCK:
+            if job_id in MUX_JOBS:
+                MUX_JOBS[job_id]["status"] = "error"
+                MUX_JOBS[job_id]["error"] = str(e)
+                MUX_JOBS[job_id]["phase"] = "Gagal mengonversi ke MP3"
+        cleanup_dir(tmp_dir)
+
+
+@app.post("/audio-start")
+def start_audio_job(
+    body: AudioStartRequest,
+    x_worker_secret: Optional[str] = Header(default=None),
+):
+    verify_secret(x_worker_secret)
+    cleanup_expired_jobs()
+
+    if not is_allowed_stream_url(body.audio_url):
+        raise HTTPException(status_code=400, detail="Audio stream URL tidak diizinkan.")
+
+    job_id = uuid.uuid4().hex
+    with JOBS_LOCK:
+        MUX_JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "processing",
+            "progress": 1,
+            "phase": "Memulai konversi MP3...",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "final_size": 0,
+            "title": body.title,
+            "out_ext": "mp3",
+            "media_type": "audio/mpeg",
+            "created_at": time.time(),
+            "error": None,
+        }
+
+    t = threading.Thread(
+        target=run_audio_job,
+        args=(job_id, body.audio_url, body.title, body.bitrate_kbps, body.duration_seconds),
+        daemon=True,
+    )
+    t.start()
+    return {"job_id": job_id}
+
+
 @app.post("/mux-start")
 def start_mux_job(
     body: MuxStartRequest,
@@ -470,8 +628,10 @@ def get_mux_file(job_id: str, background_tasks: BackgroundTasks):
         out_file = job["out_file"]
         tmp_dir = job["tmp_dir"]
         title = job["title"]
+        out_ext = job.get("out_ext", "mp4")
+        media_type = job.get("media_type", "video/mp4")
 
-    safe_name = sanitize_filename(title, "mp4")
+    safe_name = sanitize_filename(title, out_ext)
     encoded_name = quote(safe_name)
 
     def cleanup_after():
@@ -483,7 +643,7 @@ def get_mux_file(job_id: str, background_tasks: BackgroundTasks):
     background_tasks.add_task(cleanup_after)
     return FileResponse(
         path=out_file,
-        media_type="video/mp4",
+        media_type=media_type,
         headers={
             "Content-Disposition": f"attachment; filename=\"{encoded_name}\"; filename*=UTF-8''{encoded_name}"
         },

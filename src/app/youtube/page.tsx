@@ -36,6 +36,7 @@ import {
 import { formatBytes } from '@/lib/validation/file-validator';
 import { fetchYouTubeInfoFromBrowser } from '@/lib/youtube/client-fallback';
 import {
+  buildAudioOptionsWithMp3,
   getFilteredAndSortedVideos,
   getFilteredAndSortedAudios,
   type YouTubeVideoInfo,
@@ -334,13 +335,21 @@ export default function YouTubeLabPage() {
     ? getFilteredAndSortedVideos(videoInfo.videoFormats, videoSort)
     : [];
 
+  const allAudioOptions = videoInfo
+    ? buildAudioOptionsWithMp3(
+        videoInfo.audioFormats,
+        videoInfo.durationSeconds,
+        YT_WORKER_URL ? videoInfo.videoFormats : undefined
+      )
+    : [];
+
   const displayedAudios = videoInfo
-    ? getFilteredAndSortedAudios(videoInfo.audioFormats, audioFormatFilter, audioSort)
+    ? getFilteredAndSortedAudios(allAudioOptions, audioFormatFilter, audioSort)
     : [];
 
   const bestMuxAudio =
     videoInfo?.audioFormats?.find((a) => a.container === 'm4a') ||
-    videoInfo?.audioFormats?.[0] ||
+    videoInfo?.audioFormats?.find((a) => a.container !== 'mp3') ||
     null;
 
   const canAutoMux = Boolean(YT_WORKER_URL && bestMuxAudio);
@@ -447,6 +456,88 @@ export default function YouTubeLabPage() {
     triggerBlobSave(blob, filename);
   };
 
+  const runRailwayWorkerDownload = async (
+    startPath: '/mux-start' | '/audio-start',
+    payload: Record<string, unknown>,
+    formatId: string,
+    label: string,
+    ext: string,
+    initialPhase: string,
+    initialTotalBytes: number
+  ) => {
+    if (!videoInfo) return;
+
+    setActiveDownload({
+      formatId,
+      label,
+      progress: 2,
+      phase: initialPhase,
+      downloadedBytes: 0,
+      totalBytes: initialTotalBytes,
+    });
+
+    const startRes = await fetch(`${YT_WORKER_URL}${startPath}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    if (!startRes.ok) {
+      throw new Error(`Gagal memulai worker Railway (HTTP ${startRes.status}).`);
+    }
+
+    const { job_id } = await startRes.json();
+    let finalSize = 0;
+
+    while (true) {
+      await new Promise((r) => setTimeout(r, 500));
+      const stRes = await fetch(`${YT_WORKER_URL}/mux-status/${job_id}`);
+      if (!stRes.ok) throw new Error('Gagal memeriksa status pemrosesan.');
+      const st = await stRes.json();
+
+      if (st.status === 'error') {
+        throw new Error(st.error || 'Gagal memproses media di server.');
+      }
+
+      if (st.status === 'ready') {
+        finalSize = st.final_size || 0;
+        break;
+      }
+
+      const mappedPct = Math.min(82, Math.round((st.progress || 0) * 0.82));
+      setActiveDownload({
+        formatId,
+        label,
+        progress: mappedPct,
+        phase: st.phase || 'Memproses...',
+        downloadedBytes: st.downloaded_bytes || 0,
+        totalBytes: st.total_bytes || 0,
+      });
+    }
+
+    const fileUrl = `${YT_WORKER_URL}/mux-file/${job_id}`;
+    const safeName = sanitizeDownloadFilename(videoInfo.title, ext);
+
+    if (finalSize > 0 && finalSize <= 220 * 1024 * 1024) {
+      await streamToBrowserWithProgress(fileUrl, safeName, formatId, label, 82, 18);
+    } else {
+      setActiveDownload({
+        formatId,
+        label,
+        progress: 100,
+        phase: 'Siap! Mengunduh langsung via Download Manager browser...',
+        downloadedBytes: finalSize,
+        totalBytes: finalSize,
+      });
+      const a = document.createElement('a');
+      a.href = fileUrl;
+      a.download = safeName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+  };
+
   const handleDownloadFormat = async (fmt: YouTubeFormatOption) => {
     if (!videoInfo || activeDownload) return;
     setErrorMsg(null);
@@ -455,97 +546,46 @@ export default function YouTubeLabPage() {
     try {
       // Case 1: Video requires Railway ffmpeg auto-muxing -> poll REAL server progress!
       if (fmt.type === 'video' && !fmt.hasAudio && bestMuxAudio && YT_WORKER_URL) {
-        setActiveDownload({
-          formatId: fmt.id,
-          label,
-          progress: 2,
-          phase: 'Mengirim tugas penggabungan ke server Railway...',
-          downloadedBytes: 0,
-          totalBytes: fmt.contentLength || 0,
-        });
-
-        const startRes = await fetch(`${YT_WORKER_URL}/mux-start`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        await runRailwayWorkerDownload(
+          '/mux-start',
+          {
             video_url: fmt.directUrl,
             audio_url: bestMuxAudio.directUrl,
             title: videoInfo.title,
             audio_is_mp4: bestMuxAudio.container === 'm4a',
-          }),
-        });
-
-        if (!startRes.ok) {
-          throw new Error(`Gagal memulai worker Railway (HTTP ${startRes.status}).`);
-        }
-
-        const { job_id } = await startRes.json();
-
-        // Poll real job status every 500ms
-        let finalSize = 0;
-        while (true) {
-          await new Promise((r) => setTimeout(r, 500));
-          const stRes = await fetch(`${YT_WORKER_URL}/mux-status/${job_id}`);
-          if (!stRes.ok) throw new Error('Gagal memeriksa status penggabungan.');
-          const st = await stRes.json();
-
-          if (st.status === 'error') {
-            throw new Error(st.error || 'Gagal menggabungkan video & suara.');
-          }
-
-          if (st.status === 'ready') {
-            finalSize = st.final_size || 0;
-            break;
-          }
-
-          // Map server progress (0-100) to overall phase (0-80%) when streaming to browser,
-          // or (0-98%) for very large files handed directly to browser disk manager
-          const mappedPct = Math.min(82, Math.round((st.progress || 0) * 0.82));
-          setActiveDownload({
-            formatId: fmt.id,
-            label,
-            progress: mappedPct,
-            phase: st.phase || 'Memproses...',
-            downloadedBytes: st.downloaded_bytes || 0,
-            totalBytes: st.total_bytes || 0,
-          });
-        }
-
-        const fileUrl = `${YT_WORKER_URL}/mux-file/${job_id}`;
-        const safeName = sanitizeDownloadFilename(videoInfo.title, 'mp4');
-
-        // For files <= 220 MB, stream via ReadableStream so browser transfer shows real 82%->100%
-        if (finalSize > 0 && finalSize <= 220 * 1024 * 1024) {
-          await streamToBrowserWithProgress(
-            fileUrl,
-            safeName,
-            fmt.id,
-            label,
-            82,
-            18
-          );
-        } else {
-          setActiveDownload({
-            formatId: fmt.id,
-            label,
-            progress: 100,
-            phase: 'Siap! Mengunduh langsung via Download Manager browser...',
-            downloadedBytes: finalSize,
-            totalBytes: finalSize,
-          });
-          const a = document.createElement('a');
-          a.href = fileUrl;
-          a.download = safeName;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-        }
-
+          },
+          fmt.id,
+          label,
+          'mp4',
+          'Mengirim tugas penggabungan ke server Railway...',
+          fmt.contentLength || 0
+        );
         setTimeout(() => setActiveDownload(null), 2500);
         return;
       }
 
-      // Case 2: Direct audio or progressive video -> stream bytes with real % progress!
+      // Case 1b: MP3 Audio transcoding via Railway ffmpeg -> poll REAL progress!
+      if (fmt.type === 'audio' && fmt.container === 'mp3' && YT_WORKER_URL) {
+        await runRailwayWorkerDownload(
+          '/audio-start',
+          {
+            audio_url: fmt.directUrl,
+            title: videoInfo.title,
+            bitrate_kbps: fmt.bitrate || 320,
+            duration_seconds: videoInfo.durationSeconds || 0,
+            target_ext: 'mp3',
+          },
+          fmt.id,
+          label,
+          'mp3',
+          'Mengirim tugas konversi MP3 ke server Railway...',
+          fmt.contentLength || 0
+        );
+        setTimeout(() => setActiveDownload(null), 2500);
+        return;
+      }
+
+      // Case 2: Direct audio (M4A/WEBM) or progressive video -> stream bytes with real % progress!
       const downloadUrl = buildDownloadHref(fmt);
       const safeName = sanitizeDownloadFilename(
         videoInfo.title,
@@ -885,8 +925,8 @@ export default function YouTubeLabPage() {
                 <Music className="w-4 h-4" />
                 <span>
                   Suara Saja / Audio (
-                  {videoInfo.audioFormats.length > 0
-                    ? videoInfo.audioFormats.length
+                  {allAudioOptions.length > 0
+                    ? allAudioOptions.length
                     : fallbackAudioSource
                     ? 1
                     : 0}
@@ -1014,7 +1054,7 @@ export default function YouTubeLabPage() {
               {activeTab === 'audio' && (
                 <>
                   {/* Audio Format Filter & Sort Bar */}
-                  {videoInfo.audioFormats.length > 0 && (
+                  {allAudioOptions.length > 0 && (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3.5 mb-2 border-b border-slate-100">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 mr-1">
@@ -1024,6 +1064,7 @@ export default function YouTubeLabPage() {
                         {(
                           [
                             { id: 'all', label: 'Semua' },
+                            { id: 'mp3', label: 'MP3' },
                             { id: 'm4a', label: 'M4A' },
                             { id: 'webm', label: 'WEBM' },
                           ] as const
@@ -1053,15 +1094,15 @@ export default function YouTubeLabPage() {
                           onChange={(e) => setAudioSort(e.target.value as AudioSortOrder)}
                           className="bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-slate-700 text-[11px] font-bold rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-emerald-500/30 cursor-pointer"
                         >
-                          <option value="best">Kualitas Terbaik (Atas Duluan)</option>
-                          <option value="by_format">Berdasarkan Format &amp; Terbaik</option>
+                          <option value="best">Default MP3 &amp; Kualitas Terbaik</option>
+                          <option value="by_format">Berdasarkan Format (MP3 Teratas)</option>
                           <option value="smallest">Ukuran Terkecil (Hemat Kuota)</option>
                         </select>
                       </div>
                     </div>
                   )}
 
-                  {videoInfo.audioFormats.length === 0 ? (
+                  {allAudioOptions.length === 0 ? (
                     fallbackAudioSource ? (
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 shadow-sm">
                         <div className="flex items-center gap-3 min-w-0">
@@ -1137,12 +1178,14 @@ export default function YouTubeLabPage() {
                               {idx === 0 && audioSort !== 'smallest' && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">
                                   <Sparkles className="w-3 h-3" />
-                                  Kualitas Terbaik
+                                  {fmt.container === 'mp3'
+                                    ? 'Default · Kualitas Terbaik'
+                                    : 'Kualitas Terbaik'}
                                 </span>
                               )}
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                 <Music className="w-3 h-3" />
-                                Audio Murni
+                                {fmt.container === 'mp3' ? 'Musik MP3 · Siap Putar' : 'Audio Murni'}
                               </span>
                             </div>
                             <p className="text-[11px] text-slate-500 font-mono mt-0.5">
@@ -1171,7 +1214,9 @@ export default function YouTubeLabPage() {
                           ) : (
                             <>
                               <Download className="w-3.5 h-3.5" />
-                              <span>Unduh Audio</span>
+                              <span>
+                                {fmt.container === 'mp3' ? 'Unduh MP3' : 'Unduh Audio'}
+                              </span>
                             </>
                           )}
                         </button>
