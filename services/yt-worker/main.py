@@ -1,5 +1,7 @@
 import os
 import re
+import json
+import glob
 import time
 import uuid
 import shutil
@@ -8,7 +10,7 @@ import threading
 import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from urllib.parse import quote, urlparse, parse_qs
 
 from fastapi import FastAPI, HTTPException, Query, BackgroundTasks, Header
@@ -37,17 +39,28 @@ BROWSER_UA = (
 # In-memory mux jobs store (cleaned up after file delivery or 15 min TTL)
 MUX_JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+INFO_CACHE: Dict[str, Dict[str, Any]] = {}
+INFO_CACHE_TTL = 300  # 5 minutes
+
+YTDLP_CLIENT_PROFILES: List[Optional[List[str]]] = [
+    None,
+    ["mweb", "web", "tv"],
+    ["android_vr", "ios", "web_embedded"],
+]
 
 
 class MuxStartRequest(BaseModel):
-    video_url: str
-    audio_url: str
+    video_url: str = ""
+    audio_url: str = ""
+    video_id: Optional[str] = None
+    target_height: int = 720
     title: str = "youtube_video"
     audio_is_mp4: bool = True
 
 
 class AudioStartRequest(BaseModel):
-    audio_url: str
+    audio_url: str = ""
+    video_id: Optional[str] = None
     title: str = "youtube_audio"
     bitrate_kbps: int = 320
     duration_seconds: int = 0
@@ -191,17 +204,140 @@ def download_to_file(url: str, dest_path: str, on_bytes=None):
                 on_bytes(len(buf))
 
 
-def get_base_ydl_opts(tmp_dir: Optional[str] = None) -> dict:
-    opts = {
+def is_pot_server_alive() -> bool:
+    try:
+        req = urllib.request.Request("http://127.0.0.1:4416/ping")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def extract_yt_id(raw: str) -> Optional[str]:
+    if not raw:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw.strip()):
+        return raw.strip()
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})", raw)
+    return m.group(1) if m else None
+
+
+def test_stream_url_ok(url: str) -> bool:
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": BROWSER_UA, "Range": "bytes=0-127"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status in (200, 206)
+    except Exception:
+        return False
+
+
+def fetch_working_stream_urls_from_mirrors(
+    video_id: str,
+    target_height: int = 720,
+) -> Dict[str, Any]:
+    candidates = [
+        "https://yt.chocolatemoo53.com",
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://invidious.privacyredirect.com",
+    ]
+    try:
+        req = urllib.request.Request(
+            "https://api.invidious.io/instances.json?sort_by=health",
+            headers={"User-Agent": BROWSER_UA},
+        )
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            inst_list = json.loads(resp.read().decode("utf-8"))
+            if isinstance(inst_list, list):
+                for entry in inst_list:
+                    if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict):
+                        if entry[1].get("type") == "https" and entry[1].get("api"):
+                            u = f"https://{entry[0]}"
+                            if u not in candidates:
+                                candidates.append(u)
+                    if len(candidates) >= 10:
+                        break
+    except Exception:
+        pass
+
+    result: Dict[str, Any] = {}
+    for base in candidates:
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/v1/videos/{video_id}",
+                headers={"User-Agent": BROWSER_UA},
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status != 200:
+                    continue
+                data = json.loads(resp.read().decode("utf-8"))
+            adaptive = data.get("adaptiveFormats") or []
+            audios = [
+                f for f in adaptive
+                if str(f.get("type", "")).startswith("audio/") and f.get("url")
+            ]
+            audios.sort(key=lambda f: int(f.get("bitrate") or 0), reverse=True)
+            for af in audios[:3]:
+                for test_url in [
+                    af["url"],
+                    f"{base}/latest_version?id={video_id}&itag={af.get('itag')}&local=true",
+                ]:
+                    if test_stream_url_ok(test_url):
+                        result["audio_url"] = test_url
+                        result["audio_is_mp4"] = "webm" not in str(af.get("type", "")).lower()
+                        break
+                if "audio_url" in result:
+                    break
+
+            videos = [
+                f for f in adaptive
+                if str(f.get("type", "")).startswith("video/mp4") and f.get("url")
+            ]
+            videos.sort(
+                key=lambda f: int(re.search(r"(\d+)", str(f.get("qualityLabel") or "0")).group(1)),
+                reverse=True,
+            )
+            chosen_vid = next(
+                (v for v in videos if int(re.search(r"(\d+)", str(v.get("qualityLabel") or "0")).group(1)) <= target_height),
+                videos[-1] if videos else None,
+            )
+            if chosen_vid:
+                for test_url in [
+                    chosen_vid["url"],
+                    f"{base}/latest_version?id={video_id}&itag={chosen_vid.get('itag')}&local=true",
+                ]:
+                    if test_stream_url_ok(test_url):
+                        result["video_url"] = test_url
+                        break
+            if "audio_url" in result:
+                return result
+        except Exception:
+            continue
+    return result
+
+
+def get_base_ydl_opts(
+    tmp_dir: Optional[str] = None,
+    client_profile: Optional[List[str]] = None,
+) -> dict:
+    opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_simply", "web_embedded", "mweb", "android_vr"],
-            }
-        },
+        "socket_timeout": 25,
+        "retries": 2,
     }
+    yt_args: Dict[str, Any] = {}
+    if client_profile:
+        yt_args["player_client"] = client_profile
+    opts["extractor_args"] = {
+        "youtubepot-bgutilhttp": {"base_url": ["http://127.0.0.1:4416"]},
+    }
+    if yt_args:
+        opts["extractor_args"]["youtube"] = yt_args
+
     if YOUTUBE_COOKIES and tmp_dir:
         cookie_path = os.path.join(tmp_dir, "cookies.txt")
         with open(cookie_path, "w", encoding="utf-8") as cf:
@@ -210,9 +346,73 @@ def get_base_ydl_opts(tmp_dir: Optional[str] = None) -> dict:
     return opts
 
 
+def download_via_ytdlp_profiles(
+    job_id: str,
+    video_id: str,
+    tmp_dir: str,
+    fmt_spec: str,
+    out_prefix: str,
+    progress_start: int,
+    progress_span: int,
+    merge_mp4: bool = False,
+) -> str:
+    yt_url = f"https://www.youtube.com/watch?v={video_id}"
+    last_err = "yt-dlp gagal mengekstrak stream."
+
+    def hook(d: Dict[str, Any]):
+        if d.get("status") == "downloading":
+            downloaded = int(d.get("downloaded_bytes") or 0)
+            total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            with JOBS_LOCK:
+                if job_id in MUX_JOBS:
+                    MUX_JOBS[job_id]["downloaded_bytes"] = downloaded
+                    if total > 0:
+                        MUX_JOBS[job_id]["total_bytes"] = total
+                        pct = min(
+                            progress_start + progress_span,
+                            progress_start + int((downloaded / total) * progress_span),
+                        )
+                        MUX_JOBS[job_id]["progress"] = pct
+
+    for idx, profile in enumerate(YTDLP_CLIENT_PROFILES):
+        outtmpl = f"{out_prefix}_{idx}.%(ext)s" if not merge_mp4 else f"{out_prefix}.mp4"
+        opts: Dict[str, Any] = {
+            **get_base_ydl_opts(tmp_dir, profile),
+            "format": fmt_spec,
+            "outtmpl": outtmpl,
+            "progress_hooks": [hook],
+            "overwrites": True,
+        }
+        if merge_mp4:
+            opts["merge_output_format"] = "mp4"
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([yt_url])
+            if merge_mp4 and os.path.exists(f"{out_prefix}.mp4") and os.path.getsize(f"{out_prefix}.mp4") > 0:
+                return f"{out_prefix}.mp4"
+            matches = [
+                p for p in glob.glob(f"{out_prefix}_{idx}.*")
+                if not p.endswith(".part") and os.path.getsize(p) > 0
+            ]
+            if matches:
+                return matches[0]
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    raise RuntimeError(last_err)
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "ffmpeg": bool(shutil.which("ffmpeg"))}
+    return {
+        "status": "ok",
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "deno": bool(shutil.which("deno")),
+        "pot_server": is_pot_server_alive(),
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
+    }
 
 
 @app.get("/info")
@@ -221,15 +421,33 @@ def get_info(
     x_worker_secret: Optional[str] = Header(default=None),
 ):
     verify_secret(x_worker_secret)
+    vid = extract_yt_id(url)
+    now = time.time()
+    if vid and vid in INFO_CACHE:
+        cached = INFO_CACHE[vid]
+        if now - cached["ts"] < INFO_CACHE_TTL:
+            return cached["data"]
+
     tmp_dir = tempfile.mkdtemp(prefix="droplink_info_")
+    info = None
+    last_err = ""
 
     try:
-        ydl_opts = {
-            **get_base_ydl_opts(tmp_dir),
-            "skip_download": True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        for profile in YTDLP_CLIENT_PROFILES:
+            try:
+                ydl_opts = {
+                    **get_base_ydl_opts(tmp_dir, profile),
+                    "skip_download": True,
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                if info:
+                    break
+            except Exception as e:
+                last_err = str(e)
+                continue
+        if not info:
+            raise RuntimeError(last_err or "yt-dlp failed")
     except Exception as e:
         cleanup_dir(tmp_dir)
         raise HTTPException(status_code=500, detail=f"yt-dlp info error: {str(e)}")
@@ -243,82 +461,86 @@ def get_info(
     thumbnail = info.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
 
     formats = info.get("formats") or []
-    heights_seen = {}
+    videos_by_height: Dict[int, Dict[str, Any]] = {}
+    audios_seen: Dict[str, Dict[str, Any]] = {}
     best_audio_size = 0
 
     for f in formats:
+        f_url = f.get("url") or ""
+        if not f_url:
+            continue
         acodec = f.get("acodec")
         vcodec = f.get("vcodec")
+        sz = int(f.get("filesize") or f.get("filesize_approx") or 0)
+
         if acodec and acodec != "none" and (not vcodec or vcodec == "none"):
-            sz = f.get("filesize") or f.get("filesize_approx") or 0
             if sz > best_audio_size:
                 best_audio_size = sz
+            abr = int(round(float(f.get("abr") or f.get("tbr") or 128)))
+            raw_ext = str(f.get("ext") or "m4a").lower()
+            container = "m4a" if raw_ext in ("m4a", "mp4", "aac") else "webm"
+            key = f"{abr}kbps_{container}"
+            if key not in audios_seen or sz > int(audios_seen[key].get("contentLength") or 0):
+                audios_seen[key] = {
+                    "id": f"worker_a_{f.get('format_id') or key}",
+                    "type": "audio",
+                    "qualityLabel": f"{abr} kbps",
+                    "bitrate": abr,
+                    "container": container,
+                    "hasAudio": True,
+                    "hasVideo": False,
+                    "contentLength": sz if sz > 0 else None,
+                    "sizeFormatted": format_bytes(sz),
+                    "directUrl": f_url,
+                    "source": "railway-worker",
+                    "deliveryMode": "server-proxy",
+                }
+        elif vcodec and vcodec != "none" and f.get("height"):
+            h = int(f.get("height"))
+            if h < 144:
+                continue
+            has_aud = bool(acodec and acodec != "none")
+            ext = str(f.get("ext") or "mp4").lower()
+            container = "webm" if ext == "webm" else "mp4"
+            existing = videos_by_height.get(h)
+            prefer_new = (
+                not existing
+                or (container == "mp4" and existing["container"] != "mp4")
+                or (container == existing["container"] and has_aud and not existing["hasAudio"])
+                or (container == existing["container"] and sz > int(existing.get("_raw_sz") or 0))
+            )
+            if prefer_new:
+                est_size = sz + best_audio_size if (sz and not has_aud) else sz
+                videos_by_height[h] = {
+                    "id": f"worker_v_{h}p",
+                    "type": "video",
+                    "qualityLabel": f"{h}p",
+                    "height": h,
+                    "container": container,
+                    "hasAudio": has_aud,
+                    "hasVideo": True,
+                    "contentLength": est_size if est_size > 0 else None,
+                    "sizeFormatted": format_bytes(est_size),
+                    "directUrl": f_url,
+                    "source": "railway-worker",
+                    "deliveryMode": "server-proxy",
+                    "_raw_sz": sz,
+                }
 
-    for f in formats:
-        vcodec = f.get("vcodec")
-        height = f.get("height")
-        if vcodec and vcodec != "none" and height:
-            sz = f.get("filesize") or f.get("filesize_approx") or 0
-            if height not in heights_seen or sz > heights_seen[height]:
-                heights_seen[height] = sz
-
-    sorted_heights = sorted(heights_seen.keys(), reverse=True)
     video_formats = []
-    for h in sorted_heights:
-        if h < 144:
-            continue
-        est_size = heights_seen[h] + best_audio_size if heights_seen[h] else 0
-        video_formats.append(
-            {
-                "id": f"worker_v_{h}p",
-                "type": "video",
-                "qualityLabel": f"{h}p",
-                "height": h,
-                "container": "mp4",
-                "hasAudio": True,
-                "hasVideo": True,
-                "sizeFormatted": format_bytes(est_size),
-                "source": "railway-worker",
-            }
-        )
+    for h in sorted(videos_by_height.keys(), reverse=True):
+        entry = {k: v for k, v in videos_by_height[h].items() if not k.startswith("_")}
+        if not entry["hasAudio"] and entry["contentLength"] is None and best_audio_size > 0:
+            entry["sizeFormatted"] = format_bytes(best_audio_size)
+        video_formats.append(entry)
 
-    audio_formats = [
-        {
-            "id": "worker_a_mp3_320",
-            "type": "audio",
-            "qualityLabel": "320 kbps",
-            "bitrate": 320,
-            "container": "mp3",
-            "hasAudio": True,
-            "hasVideo": False,
-            "sizeFormatted": format_bytes(best_audio_size),
-            "source": "railway-worker",
-        },
-        {
-            "id": "worker_a_mp3_192",
-            "type": "audio",
-            "qualityLabel": "192 kbps",
-            "bitrate": 192,
-            "container": "mp3",
-            "hasAudio": True,
-            "hasVideo": False,
-            "sizeFormatted": format_bytes(best_audio_size),
-            "source": "railway-worker",
-        },
-        {
-            "id": "worker_a_m4a_128",
-            "type": "audio",
-            "qualityLabel": "128 kbps",
-            "bitrate": 128,
-            "container": "m4a",
-            "hasAudio": True,
-            "hasVideo": False,
-            "sizeFormatted": format_bytes(best_audio_size),
-            "source": "railway-worker",
-        },
-    ]
+    audio_formats = sorted(
+        audios_seen.values(),
+        key=lambda a: int(a.get("bitrate") or 0),
+        reverse=True,
+    )
 
-    return {
+    payload = {
         "videoId": video_id,
         "title": title,
         "author": author,
@@ -329,9 +551,20 @@ def get_info(
         "audioFormats": audio_formats,
         "engineUsed": "railway-worker",
     }
+    if video_id:
+        INFO_CACHE[video_id] = {"ts": time.time(), "data": payload}
+    return payload
 
 
-def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_is_mp4: bool):
+def run_mux_job(
+    job_id: str,
+    video_url: str,
+    audio_url: str,
+    video_id: Optional[str],
+    target_height: int,
+    title: str,
+    audio_is_mp4: bool,
+):
     tmp_dir = tempfile.mkdtemp(prefix="droplink_mux_")
     vid_file = os.path.join(tmp_dir, "video.bin")
     aud_file = os.path.join(tmp_dir, "audio.bin")
@@ -343,33 +576,86 @@ def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_i
         MUX_JOBS[job_id]["progress"] = 3
 
     try:
-        v_len = get_content_length(video_url) or 0
-        a_len = get_content_length(audio_url) or 0
-        total_bytes = v_len + a_len
-        dl_lock = threading.Lock()
-        dl_state = {"bytes": 0}
+        direct_ok = False
+        if video_url and audio_url:
+            try:
+                v_len = get_content_length(video_url) or 0
+                a_len = get_content_length(audio_url) or 0
+                total_bytes = v_len + a_len
+                dl_lock = threading.Lock()
+                dl_state = {"bytes": 0}
 
-        with JOBS_LOCK:
-            MUX_JOBS[job_id]["total_bytes"] = total_bytes
-            MUX_JOBS[job_id]["phase"] = "Mengunduh video & suara dari YouTube..."
-            MUX_JOBS[job_id]["progress"] = 5
+                with JOBS_LOCK:
+                    MUX_JOBS[job_id]["total_bytes"] = total_bytes
+                    MUX_JOBS[job_id]["phase"] = "Mengunduh video & suara dari YouTube..."
+                    MUX_JOBS[job_id]["progress"] = 5
 
-        def on_bytes(n: int):
-            with dl_lock:
-                dl_state["bytes"] += n
-                cur = dl_state["bytes"]
-            with JOBS_LOCK:
-                if job_id in MUX_JOBS:
-                    MUX_JOBS[job_id]["downloaded_bytes"] = cur
-                    if total_bytes > 0:
-                        pct = min(75, 5 + int((cur / total_bytes) * 70))
-                        MUX_JOBS[job_id]["progress"] = pct
+                def on_bytes(n: int):
+                    with dl_lock:
+                        dl_state["bytes"] += n
+                        cur = dl_state["bytes"]
+                    with JOBS_LOCK:
+                        if job_id in MUX_JOBS:
+                            MUX_JOBS[job_id]["downloaded_bytes"] = cur
+                            if total_bytes > 0:
+                                pct = min(75, 5 + int((cur / total_bytes) * 70))
+                                MUX_JOBS[job_id]["progress"] = pct
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_vid = pool.submit(download_to_file, video_url, vid_file, on_bytes)
-            f_aud = pool.submit(download_to_file, audio_url, aud_file, on_bytes)
-            f_vid.result()
-            f_aud.result()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_vid = pool.submit(download_to_file, video_url, vid_file, on_bytes)
+                    f_aud = pool.submit(download_to_file, audio_url, aud_file, on_bytes)
+                    f_vid.result()
+                    f_aud.result()
+                direct_ok = True
+            except Exception as direct_err:
+                if not video_id:
+                    raise direct_err
+                with JOBS_LOCK:
+                    if job_id in MUX_JOBS:
+                        MUX_JOBS[job_id]["progress"] = 10
+                        MUX_JOBS[job_id]["phase"] = "Stream dibatasi (403) — mengambil via jalur anti-blokir..."
+
+        if not direct_ok:
+            if not video_id:
+                raise RuntimeError("Stream tidak tersedia dan ID video kosong.")
+            fmt_spec = (
+                f"bestvideo[height<={target_height}][ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={target_height}]+bestaudio/"
+                f"best[height<={target_height}]/best"
+            )
+            try:
+                downloaded_mp4 = download_via_ytdlp_profiles(
+                    job_id,
+                    video_id,
+                    tmp_dir,
+                    fmt_spec,
+                    os.path.join(tmp_dir, "ytdl_merged"),
+                    12,
+                    82,
+                    merge_mp4=True,
+                )
+                shutil.move(downloaded_mp4, out_file)
+                final_size = os.path.getsize(out_file)
+                with JOBS_LOCK:
+                    if job_id in MUX_JOBS:
+                        MUX_JOBS[job_id]["status"] = "ready"
+                        MUX_JOBS[job_id]["progress"] = 100
+                        MUX_JOBS[job_id]["phase"] = "Siap dikirim ke browser!"
+                        MUX_JOBS[job_id]["out_file"] = out_file
+                        MUX_JOBS[job_id]["out_ext"] = "mp4"
+                        MUX_JOBS[job_id]["media_type"] = "video/mp4"
+                        MUX_JOBS[job_id]["final_size"] = final_size
+                return
+            except Exception as ytdl_err:
+                mirrors = fetch_working_stream_urls_from_mirrors(video_id, target_height)
+                if "video_url" not in mirrors or "audio_url" not in mirrors:
+                    raise RuntimeError(f"Jalur cadangan gagal memulihkan stream 403: {ytdl_err}")
+                audio_is_mp4 = bool(mirrors.get("audio_is_mp4", True))
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_vid = pool.submit(download_to_file, mirrors["video_url"], vid_file, None)
+                    f_aud = pool.submit(download_to_file, mirrors["audio_url"], aud_file, None)
+                    f_vid.result()
+                    f_aud.result()
 
         with JOBS_LOCK:
             if job_id in MUX_JOBS:
@@ -406,6 +692,8 @@ def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_i
                 MUX_JOBS[job_id]["progress"] = 100
                 MUX_JOBS[job_id]["phase"] = "Siap dikirim ke browser!"
                 MUX_JOBS[job_id]["out_file"] = out_file
+                MUX_JOBS[job_id]["out_ext"] = "mp4"
+                MUX_JOBS[job_id]["media_type"] = "video/mp4"
                 MUX_JOBS[job_id]["final_size"] = final_size
     except Exception as e:
         with JOBS_LOCK:
@@ -419,13 +707,16 @@ def run_mux_job(job_id: str, video_url: str, audio_url: str, title: str, audio_i
 def run_audio_job(
     job_id: str,
     audio_url: str,
+    video_id: Optional[str],
     title: str,
     bitrate_kbps: int,
     duration_seconds: int,
+    target_ext: str = "mp3",
 ):
     tmp_dir = tempfile.mkdtemp(prefix="droplink_aud_")
     aud_file = os.path.join(tmp_dir, "audio_src.bin")
-    out_file = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.mp3")
+    safe_ext = target_ext.lower() if target_ext.lower() in ("mp3", "m4a", "webm") else "mp3"
+    out_file = os.path.join(tmp_dir, f"{uuid.uuid4().hex}.{safe_ext}")
     safe_bitrate = bitrate_kbps if bitrate_kbps in (128, 192, 320) else 320
     clean_meta_title = re.sub(r"[\r\n\x00]+", " ", title or "YouTube Audio").strip()[:120]
 
@@ -435,47 +726,86 @@ def run_audio_job(
         MUX_JOBS[job_id]["progress"] = 3
 
     try:
-        total_bytes = get_content_length(audio_url) or 0
-        dl_state = {"bytes": 0}
-        dl_lock = threading.Lock()
+        downloaded_path = None
+        if audio_url:
+            try:
+                total_bytes = get_content_length(audio_url) or 0
+                dl_state = {"bytes": 0}
+                dl_lock = threading.Lock()
 
-        with JOBS_LOCK:
-            MUX_JOBS[job_id]["total_bytes"] = total_bytes
-            MUX_JOBS[job_id]["phase"] = "Mengunduh stream audio dari YouTube..."
-            MUX_JOBS[job_id]["progress"] = 5
+                with JOBS_LOCK:
+                    MUX_JOBS[job_id]["total_bytes"] = total_bytes
+                    MUX_JOBS[job_id]["phase"] = "Mengunduh stream audio dari YouTube..."
+                    MUX_JOBS[job_id]["progress"] = 5
 
-        def on_bytes(n: int):
-            with dl_lock:
-                dl_state["bytes"] += n
-                cur = dl_state["bytes"]
-            with JOBS_LOCK:
-                if job_id in MUX_JOBS:
-                    MUX_JOBS[job_id]["downloaded_bytes"] = cur
-                    if total_bytes > 0:
-                        pct = min(60, 5 + int((cur / total_bytes) * 55))
-                        MUX_JOBS[job_id]["progress"] = pct
+                def on_bytes(n: int):
+                    with dl_lock:
+                        dl_state["bytes"] += n
+                        cur = dl_state["bytes"]
+                    with JOBS_LOCK:
+                        if job_id in MUX_JOBS:
+                            MUX_JOBS[job_id]["downloaded_bytes"] = cur
+                            if total_bytes > 0:
+                                pct = min(60, 5 + int((cur / total_bytes) * 55))
+                                MUX_JOBS[job_id]["progress"] = pct
 
-        download_to_file(audio_url, aud_file, on_bytes)
+                download_to_file(audio_url, aud_file, on_bytes)
+                downloaded_path = aud_file
+            except Exception as direct_err:
+                if not video_id:
+                    raise direct_err
+                with JOBS_LOCK:
+                    if job_id in MUX_JOBS:
+                        MUX_JOBS[job_id]["progress"] = 10
+                        MUX_JOBS[job_id]["phase"] = "Stream dibatasi (403) — mengambil audio via jalur anti-blokir..."
+
+        if not downloaded_path:
+            if not video_id:
+                raise RuntimeError("URL audio dibatasi dan ID video tidak tersedia.")
+            try:
+                downloaded_path = download_via_ytdlp_profiles(
+                    job_id,
+                    video_id,
+                    tmp_dir,
+                    "bestaudio/best",
+                    os.path.join(tmp_dir, "ytdl_aud"),
+                    12,
+                    48,
+                    merge_mp4=False,
+                )
+            except Exception as ytdl_err:
+                mirrors = fetch_working_stream_urls_from_mirrors(video_id)
+                if "audio_url" not in mirrors:
+                    raise RuntimeError(f"Semua jalur anti-blokir gagal mengatasi 403: {ytdl_err}")
+                download_to_file(mirrors["audio_url"], aud_file, None)
+                downloaded_path = aud_file
 
         with JOBS_LOCK:
             if job_id in MUX_JOBS:
                 MUX_JOBS[job_id]["progress"] = 65
-                MUX_JOBS[job_id]["phase"] = f"Mengonversi audio ke MP3 {safe_bitrate} kbps..."
+                MUX_JOBS[job_id]["phase"] = (
+                    f"Mengonversi audio ke MP3 {safe_bitrate} kbps..."
+                    if safe_ext == "mp3"
+                    else f"Menyiapkan file audio {safe_ext.upper()}..."
+                )
+
+        if safe_ext == "mp3":
+            codec_args = ["-c:a", "libmp3lame", "-b:a", f"{safe_bitrate}k", "-id3v2_version", "3", "-metadata", f"title={clean_meta_title}"]
+            media_type = "audio/mpeg"
+        elif safe_ext == "m4a":
+            codec_args = ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
+            media_type = "audio/mp4"
+        else:
+            codec_args = ["-c:a", "libopus", "-b:a", "160k"]
+            media_type = "audio/webm"
 
         cmd = [
             "ffmpeg",
             "-y",
             "-i",
-            aud_file,
+            downloaded_path,
             "-vn",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            f"{safe_bitrate}k",
-            "-id3v2_version",
-            "3",
-            "-metadata",
-            f"title={clean_meta_title}",
+            *codec_args,
             "-progress",
             "pipe:1",
             "-nostats",
@@ -508,24 +838,24 @@ def run_audio_job(
         proc.wait(timeout=240)
         stderr_tail = proc.stderr.read()[-400:] if proc.stderr else ""
         if proc.returncode != 0 or not os.path.exists(out_file) or os.path.getsize(out_file) == 0:
-            raise RuntimeError(f"ffmpeg mp3 encode failed: {stderr_tail or 'unknown error'}")
+            raise RuntimeError(f"ffmpeg encode failed: {stderr_tail or 'unknown error'}")
 
         final_size = os.path.getsize(out_file)
         with JOBS_LOCK:
             if job_id in MUX_JOBS:
                 MUX_JOBS[job_id]["status"] = "ready"
                 MUX_JOBS[job_id]["progress"] = 100
-                MUX_JOBS[job_id]["phase"] = "MP3 siap dikirim ke browser!"
+                MUX_JOBS[job_id]["phase"] = f"{safe_ext.upper()} siap dikirim ke browser!"
                 MUX_JOBS[job_id]["out_file"] = out_file
-                MUX_JOBS[job_id]["out_ext"] = "mp3"
-                MUX_JOBS[job_id]["media_type"] = "audio/mpeg"
+                MUX_JOBS[job_id]["out_ext"] = safe_ext
+                MUX_JOBS[job_id]["media_type"] = media_type
                 MUX_JOBS[job_id]["final_size"] = final_size
     except Exception as e:
         with JOBS_LOCK:
             if job_id in MUX_JOBS:
                 MUX_JOBS[job_id]["status"] = "error"
                 MUX_JOBS[job_id]["error"] = str(e)
-                MUX_JOBS[job_id]["phase"] = "Gagal mengonversi ke MP3"
+                MUX_JOBS[job_id]["phase"] = f"Gagal memproses {safe_ext.upper()}"
         cleanup_dir(tmp_dir)
 
 
@@ -537,29 +867,40 @@ def start_audio_job(
     verify_secret(x_worker_secret)
     cleanup_expired_jobs()
 
-    if not is_allowed_stream_url(body.audio_url):
-        raise HTTPException(status_code=400, detail="Audio stream URL tidak diizinkan.")
+    has_valid_url = bool(body.audio_url) and is_allowed_stream_url(body.audio_url)
+    has_vid = bool(extract_yt_id(body.video_id or ""))
+    if not has_valid_url and not has_vid:
+        raise HTTPException(status_code=400, detail="Audio stream URL atau video_id tidak valid.")
 
+    safe_ext = body.target_ext.lower() if body.target_ext.lower() in ("mp3", "m4a", "webm") else "mp3"
     job_id = uuid.uuid4().hex
     with JOBS_LOCK:
         MUX_JOBS[job_id] = {
             "job_id": job_id,
             "status": "processing",
             "progress": 1,
-            "phase": "Memulai konversi MP3...",
+            "phase": f"Memulai pemrosesan {safe_ext.upper()}...",
             "downloaded_bytes": 0,
             "total_bytes": 0,
             "final_size": 0,
             "title": body.title,
-            "out_ext": "mp3",
-            "media_type": "audio/mpeg",
+            "out_ext": safe_ext,
+            "media_type": "audio/mpeg" if safe_ext == "mp3" else f"audio/{safe_ext}",
             "created_at": time.time(),
             "error": None,
         }
 
     t = threading.Thread(
         target=run_audio_job,
-        args=(job_id, body.audio_url, body.title, body.bitrate_kbps, body.duration_seconds),
+        args=(
+            job_id,
+            body.audio_url if has_valid_url else "",
+            extract_yt_id(body.video_id or ""),
+            body.title,
+            body.bitrate_kbps,
+            body.duration_seconds,
+            safe_ext,
+        ),
         daemon=True,
     )
     t.start()
@@ -574,8 +915,15 @@ def start_mux_job(
     verify_secret(x_worker_secret)
     cleanup_expired_jobs()
 
-    if not is_allowed_stream_url(body.video_url) or not is_allowed_stream_url(body.audio_url):
-        raise HTTPException(status_code=400, detail="Stream URL tidak diizinkan.")
+    has_urls = (
+        bool(body.video_url)
+        and bool(body.audio_url)
+        and is_allowed_stream_url(body.video_url)
+        and is_allowed_stream_url(body.audio_url)
+    )
+    has_vid = bool(extract_yt_id(body.video_id or ""))
+    if not has_urls and not has_vid:
+        raise HTTPException(status_code=400, detail="Stream URL atau video_id tidak valid.")
 
     job_id = uuid.uuid4().hex
     with JOBS_LOCK:
@@ -588,13 +936,23 @@ def start_mux_job(
             "total_bytes": 0,
             "final_size": 0,
             "title": body.title,
+            "out_ext": "mp4",
+            "media_type": "video/mp4",
             "created_at": time.time(),
             "error": None,
         }
 
     t = threading.Thread(
         target=run_mux_job,
-        args=(job_id, body.video_url, body.audio_url, body.title, body.audio_is_mp4),
+        args=(
+            job_id,
+            body.video_url if has_urls else "",
+            body.audio_url if has_urls else "",
+            extract_yt_id(body.video_id or ""),
+            body.target_height,
+            body.title,
+            body.audio_is_mp4,
+        ),
         daemon=True,
     )
     t.start()

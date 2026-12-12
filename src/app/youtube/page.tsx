@@ -368,16 +368,17 @@ export default function YouTubeLabPage() {
       return `${YT_WORKER_URL}/mux?${params.toString()}`;
     }
 
-    // 2. Direct browser audio or progressive video: proxy cleanly via Railway so Content-Disposition downloads directly
+    // 2. Audio (native M4A/WEBM): proxy cleanly via Railway so matching IP + Content-Disposition downloads reliably
+    if (fmt.type === 'audio' && YT_WORKER_URL) {
+      const params = new URLSearchParams({
+        audio_url: fmt.directUrl,
+        title: videoInfo.title,
+        ext: fmt.container || 'm4a',
+      });
+      return `${YT_WORKER_URL}/audio-proxy?${params.toString()}`;
+    }
+
     if (fmt.deliveryMode === 'direct-browser') {
-      if (fmt.type === 'audio' && YT_WORKER_URL) {
-        const params = new URLSearchParams({
-          audio_url: fmt.directUrl,
-          title: videoInfo.title,
-          ext: fmt.container || 'm4a',
-        });
-        return `${YT_WORKER_URL}/audio-proxy?${params.toString()}`;
-      }
       return fmt.directUrl;
     }
 
@@ -542,34 +543,43 @@ export default function YouTubeLabPage() {
     if (!videoInfo || activeDownload) return;
     setErrorMsg(null);
     const label = `${fmt.qualityLabel} (${fmt.container.toUpperCase()})`;
+    const resMatch = fmt.qualityLabel.match(/(\d+)p/);
+    const targetHeight = resMatch ? parseInt(resMatch[1], 10) : 720;
 
     try {
-      // Case 1: Video requires Railway ffmpeg auto-muxing -> poll REAL server progress!
-      if (fmt.type === 'video' && !fmt.hasAudio && bestMuxAudio && YT_WORKER_URL) {
+      // Case 1: Video requires Railway ffmpeg auto-muxing or came from Railway worker -> poll REAL server progress (with 403 recovery via video_id)!
+      if (
+        fmt.type === 'video' &&
+        YT_WORKER_URL &&
+        ((!fmt.hasAudio && bestMuxAudio) || fmt.source === 'railway-worker')
+      ) {
         await runRailwayWorkerDownload(
           '/mux-start',
           {
             video_url: fmt.directUrl,
-            audio_url: bestMuxAudio.directUrl,
+            audio_url: bestMuxAudio?.directUrl || '',
+            video_id: videoInfo.videoId,
+            target_height: targetHeight,
             title: videoInfo.title,
-            audio_is_mp4: bestMuxAudio.container === 'm4a',
+            audio_is_mp4: bestMuxAudio ? bestMuxAudio.container === 'm4a' : true,
           },
           fmt.id,
           label,
           'mp4',
-          'Mengirim tugas penggabungan ke server Railway...',
+          'Mengirim tugas video ke server Railway...',
           fmt.contentLength || 0
         );
         setTimeout(() => setActiveDownload(null), 2500);
         return;
       }
 
-      // Case 1b: MP3 Audio transcoding via Railway ffmpeg -> poll REAL progress!
+      // Case 1b: MP3 Audio transcoding via Railway ffmpeg -> poll REAL progress (with 403 recovery via video_id)!
       if (fmt.type === 'audio' && fmt.container === 'mp3' && YT_WORKER_URL) {
         await runRailwayWorkerDownload(
           '/audio-start',
           {
             audio_url: fmt.directUrl,
+            video_id: videoInfo.videoId,
             title: videoInfo.title,
             bitrate_kbps: fmt.bitrate || 320,
             duration_seconds: videoInfo.durationSeconds || 0,
@@ -585,7 +595,7 @@ export default function YouTubeLabPage() {
         return;
       }
 
-      // Case 2: Direct audio (M4A/WEBM) or progressive video -> stream bytes with real % progress!
+      // Case 2: Direct audio (M4A/WEBM) or progressive video -> try fast stream, auto-recover via Railway on 403/error!
       const downloadUrl = buildDownloadHref(fmt);
       const safeName = sanitizeDownloadFilename(
         videoInfo.title,
@@ -601,7 +611,46 @@ export default function YouTubeLabPage() {
         totalBytes: fmt.contentLength || 0,
       });
 
-      await streamToBrowserWithProgress(downloadUrl, safeName, fmt.id, label, 0, 100);
+      try {
+        await streamToBrowserWithProgress(downloadUrl, safeName, fmt.id, label, 0, 100);
+      } catch (streamErr) {
+        if (!YT_WORKER_URL || !videoInfo.videoId) throw streamErr;
+        if (fmt.type === 'audio') {
+          await runRailwayWorkerDownload(
+            '/audio-start',
+            {
+              audio_url: fmt.directUrl,
+              video_id: videoInfo.videoId,
+              title: videoInfo.title,
+              bitrate_kbps: fmt.bitrate || 192,
+              duration_seconds: videoInfo.durationSeconds || 0,
+              target_ext: fmt.container === 'webm' ? 'webm' : 'm4a',
+            },
+            fmt.id,
+            label,
+            fmt.container === 'webm' ? 'webm' : 'm4a',
+            'Stream dibatasi (403) — memulihkan unduhan audio...',
+            fmt.contentLength || 0
+          );
+        } else {
+          await runRailwayWorkerDownload(
+            '/mux-start',
+            {
+              video_url: fmt.directUrl,
+              audio_url: bestMuxAudio?.directUrl || '',
+              video_id: videoInfo.videoId,
+              target_height: targetHeight,
+              title: videoInfo.title,
+              audio_is_mp4: bestMuxAudio?.container === 'm4a',
+            },
+            fmt.id,
+            label,
+            'mp4',
+            'Stream dibatasi (403) — memulihkan unduhan video...',
+            fmt.contentLength || 0
+          );
+        }
+      }
       setTimeout(() => setActiveDownload(null), 2500);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Gagal mengunduh media.');
@@ -844,7 +893,9 @@ export default function YouTubeLabPage() {
 
               <div className="flex-1 min-w-0">
                 <span className="inline-block text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 mb-2">
-                  {videoInfo.engineUsed === 'ytdl'
+                  {videoInfo.engineUsed === 'railway-worker'
+                    ? 'Anti-Blokir Cloud (PO-Token Engine)'
+                    : videoInfo.engineUsed === 'ytdl'
                     ? 'Direct YouTube Stream'
                     : videoInfo.engineUsed === 'browser-direct'
                     ? 'Browser Direct Bypass (Anti-Blokir Cloud)'

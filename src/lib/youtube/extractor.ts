@@ -235,6 +235,40 @@ async function extractViaPipedFallback(
   );
 }
 
+const YT_WORKER_URL =
+  process.env.NEXT_PUBLIC_YT_WORKER_URL ||
+  'https://yt-worker-production-9bfefed0.up.railway.app';
+
+async function extractViaRailwayWorker(videoId: string): Promise<YouTubeVideoInfo> {
+  if (!YT_WORKER_URL) {
+    throw new Error('Railway worker URL not configured');
+  }
+  const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (process.env.YT_WORKER_SECRET) {
+    headers['x-worker-secret'] = process.env.YT_WORKER_SECRET;
+  }
+  const res = await fetch(
+    `${YT_WORKER_URL}/info?url=${encodeURIComponent(ytUrl)}`,
+    {
+      headers,
+      signal: AbortSignal.timeout(12000),
+    }
+  );
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`HTTP ${res.status}${body ? `: ${body.slice(0, 140)}` : ''}`);
+  }
+  const data = await res.json();
+  if (!data?.videoId || (!data.videoFormats?.length && !data.audioFormats?.length)) {
+    throw new Error('Empty Railway worker formats');
+  }
+  return {
+    ...data,
+    engineUsed: 'railway-worker',
+  };
+}
+
 export type ExtractionProgressCallback = (percent: number, message: string) => void;
 
 export async function getYouTubeVideoInfo(
@@ -243,7 +277,25 @@ export async function getYouTubeVideoInfo(
 ): Promise<YouTubeVideoInfo> {
   const logs: EngineAttemptLog[] = [];
 
-  onProgress?.(25, 'Menguji mesin ekstraksi utama (YouTube InnerTube)...');
+  if (YT_WORKER_URL) {
+    onProgress?.(22, 'Mengekstrak via Server Anti-Blokir (PO-Token Engine)...');
+    const tRw = Date.now();
+    try {
+      const rwInfo = await extractViaRailwayWorker(videoId);
+      onProgress?.(95, 'Menyusun daftar resolusi video & audio...');
+      return rwInfo;
+    } catch (rwErr: any) {
+      logs.push({
+        engine: 'railway-worker',
+        target: `${YT_WORKER_URL}/info`,
+        status: 'failed',
+        message: rwErr?.message || String(rwErr),
+        durationMs: Date.now() - tRw,
+      });
+    }
+  }
+
+  onProgress?.(38, 'Menguji mesin ekstraksi cadangan (YouTube InnerTube)...');
   const t0 = Date.now();
   try {
     const info = await extractViaYtdl(videoId);
@@ -267,7 +319,7 @@ export async function getYouTubeVideoInfo(
     });
     console.warn('Primary ytdl extraction failed, trying cloud engines in parallel:', ytdlErr);
 
-    onProgress?.(45, 'Mencoba server Invidious & Piped Cloud...');
+    onProgress?.(55, 'Mencoba server Invidious & Piped Cloud...');
     const tInv = Date.now();
     const tPiped = Date.now();
 

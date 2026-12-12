@@ -13,7 +13,7 @@ export interface YouTubeFormatOption {
   sizeFormatted: string;
   codec?: string;
   directUrl: string;
-  source: 'ytdl' | 'invidious' | 'piped';
+  source: 'ytdl' | 'invidious' | 'piped' | 'railway-worker';
   deliveryMode?: 'server-proxy' | 'direct-browser';
 }
 
@@ -31,7 +31,8 @@ export interface YouTubeVideoInfo {
     | 'invidious-fallback'
     | 'piped-fallback'
     | 'hybrid-cloud'
-    | 'browser-direct';
+    | 'browser-direct'
+    | 'railway-worker';
 }
 
 export function safeFormatSize(rawLength: unknown): {
